@@ -73,6 +73,53 @@ function rotateY(src: number[], cosA: number, sinA: number): number[] {
   return out;
 }
 
+const MAX_STEP_SQ = 0.35 * 0.35;
+
+/**
+ * Split a user's point stream wherever a reload or dropped batch caused a large spatial jump,
+ * and apply a single lightweight interior smoothing pass so fast phone flicks read as silky curves.
+ */
+function prepareUserSegments(pts: number[]): number[][] {
+  const segments: number[][] = [];
+  let start = 0;
+
+  for (let i = 3; i < pts.length; i += 3) {
+    const dx = pts[i] - pts[i - 3];
+    const dy = pts[i + 1] - pts[i - 2];
+    const dz = pts[i + 2] - pts[i - 1];
+    if (dx * dx + dy * dy + dz * dz > MAX_STEP_SQ) {
+      if (i - start >= 6) {
+        segments.push(smoothSegment(pts, start, i));
+      }
+      start = i;
+    }
+  }
+  if (pts.length - start >= 6) {
+    segments.push(smoothSegment(pts, start, pts.length));
+  }
+  return segments;
+}
+
+function smoothSegment(src: number[], start: number, end: number): number[] {
+  const len = end - start;
+  const out = new Array<number>(len);
+  // Preserve tail and live head endpoints exactly
+  out[0] = src[start];
+  out[1] = src[start + 1];
+  out[2] = src[start + 2];
+  out[len - 3] = src[end - 3];
+  out[len - 2] = src[end - 2];
+  out[len - 1] = src[end - 1];
+
+  for (let j = 3; j < len - 3; j += 3) {
+    const k = start + j;
+    out[j] = 0.22 * src[k - 3] + 0.56 * src[k] + 0.22 * src[k + 3];
+    out[j + 1] = 0.22 * src[k - 2] + 0.56 * src[k + 1] + 0.22 * src[k + 4];
+    out[j + 2] = 0.22 * src[k - 1] + 0.56 * src[k + 2] + 0.22 * src[k + 5];
+  }
+  return out;
+}
+
 function sampleBotSteering(bot: BotRibbon, t: number): { xIn: number; yIn: number } {
   // Keep angular motion smooth and forward-flowing so bots weave graceful curves without cusps
   const xIn =
@@ -374,10 +421,14 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
 
       for (const user of users.values()) {
         if (user.c !== c || user.pts.length < 6) continue;
-        colorRibbons.push(user.pts.slice());
-        if (symmetry === 3) {
-          colorRibbons.push(rotateY(user.pts, COS120, SIN120));
-          colorRibbons.push(rotateY(user.pts, COS240, SIN240));
+        const segments = prepareUserSegments(user.pts);
+        for (let s = 0; s < segments.length; s++) {
+          const seg = segments[s];
+          colorRibbons.push(seg);
+          if (symmetry === 3) {
+            colorRibbons.push(rotateY(seg, COS120, SIN120));
+            colorRibbons.push(rotateY(seg, COS240, SIN240));
+          }
         }
       }
 
