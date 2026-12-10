@@ -1,11 +1,13 @@
 import {
   BATCH_MS,
   EVENT,
+  EVENT_JOIN,
   EVENT_PING,
   TOPIC,
   isValidBatch,
   type Batch,
   type BatchSource,
+  type JoinPayload,
 } from "./protocol";
 import type { Sculpture } from "./sculpture";
 import { supabase } from "./supabase";
@@ -19,10 +21,15 @@ type StrokeRow = {
   s: BatchSource;
 };
 
+export type LiveFeedCallbacks = {
+  onJoin?: (payload: JoinPayload) => void;
+  onLiveBatch?: (batch: Batch) => void;
+};
+
 export type FeedController = {
   loadHistory(): Promise<number>;
   startPolling(intervalMs?: number): () => void;
-  subscribeLive(): () => void;
+  subscribeLive(callbacks?: LiveFeedCallbacks): () => void;
   getCursor(): number;
 };
 
@@ -105,7 +112,7 @@ export function createFeed(sculpture: Sculpture): FeedController {
     return () => window.clearInterval(id);
   }
 
-  function subscribeLive(): () => void {
+  function subscribeLive(callbacks?: LiveFeedCallbacks): () => void {
     const channel = supabase
       .channel(TOPIC, {
         config: {
@@ -115,11 +122,22 @@ export function createFeed(sculpture: Sculpture): FeedController {
       .on("broadcast", { event: EVENT }, ({ payload }) => {
         if (isValidBatch(payload)) {
           sculpture.ingest(payload);
+          callbacks?.onLiveBatch?.(payload);
         }
       })
       .on("broadcast", { event: EVENT_PING }, ({ payload }) => {
         if (payload && typeof payload.u === "string" && payload.u.length > 0) {
           sculpture.ping(payload.u);
+        }
+      })
+      .on("broadcast", { event: EVENT_JOIN }, ({ payload }) => {
+        if (
+          payload &&
+          typeof payload.u === "string" &&
+          payload.u.length > 0 &&
+          typeof payload.c === "number"
+        ) {
+          callbacks?.onJoin?.({ u: payload.u, c: payload.c });
         }
       })
       .subscribe((status) => {
@@ -141,9 +159,40 @@ export function createFeed(sculpture: Sculpture): FeedController {
   };
 }
 
+/**
+ * Ephemeral listener used ONLY while a desktop QR modal on `/` is open,
+ * so scanning the QR immediately auto-dismisses the modal without holding open idle sockets.
+ */
+export function subscribeJoinEvents(
+  onJoin: (payload: JoinPayload) => void,
+): () => void {
+  const channel = supabase
+    .channel(TOPIC, {
+      config: {
+        broadcast: { self: false },
+      },
+    })
+    .on("broadcast", { event: EVENT_JOIN }, ({ payload }) => {
+      if (
+        payload &&
+        typeof payload.u === "string" &&
+        payload.u.length > 0 &&
+        typeof payload.c === "number"
+      ) {
+        onJoin({ u: payload.u, c: payload.c });
+      }
+    })
+    .subscribe();
+
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
 export type StrokeSender = {
   sendBatch(batch: Batch): Promise<void>;
   sendPing(u: string): Promise<void>;
+  sendJoin(u: string, c: number): Promise<void>;
   getBatchMs(): number;
   destroy(): void;
 };
@@ -226,6 +275,14 @@ export function createStrokeSender(): StrokeSender {
     }
   }
 
+  async function sendJoin(u: string, c: number): Promise<void> {
+    try {
+      await channel.httpSend(EVENT_JOIN, { u, c });
+    } catch {
+      // Non-critical UI signal; ignore errors
+    }
+  }
+
   function destroy() {
     void supabase.removeChannel(channel);
   }
@@ -233,6 +290,7 @@ export function createStrokeSender(): StrokeSender {
   return {
     sendBatch,
     sendPing,
+    sendJoin,
     getBatchMs: () => batchMs,
     destroy,
   };

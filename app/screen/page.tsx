@@ -4,10 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { CablesStage } from "@/components/CablesStage";
 import { createFeed } from "@/lib/feed";
+import { PALETTE_NAMES } from "@/lib/protocol";
 import { createSculpture, type Frame, type Sculpture } from "@/lib/sculpture";
 import { supabase } from "@/lib/supabase";
 
-type QrMode = "invite" | "label";
+type QrMode = "invite" | "dismissed" | "corner";
 
 export default function ScreenPage() {
   const [sculpture] = useState<Sculpture>(() => createSculpture());
@@ -24,6 +25,11 @@ export default function ScreenPage() {
   const [toast, setToast] = useState<string | null>(null);
   const freezingRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+  const qrModeRef = useRef<QrMode>("invite");
+
+  useEffect(() => {
+    qrModeRef.current = qrMode;
+  }, [qrMode]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -74,8 +80,28 @@ export default function ScreenPage() {
       }
     }
 
+    const seenLiveUsers = new Set<string>();
     const feed = createFeed(sculpture);
-    const unsubLive = feed.subscribeLive();
+    const unsubLive = feed.subscribeLive({
+      onJoin: ({ u, c }) => {
+        seenLiveUsers.add(u);
+        // Auto-dismiss the big QR the moment a phone scans it
+        if (qrModeRef.current === "invite") {
+          setQrMode("dismissed");
+          const colorName =
+            PALETTE_NAMES[Math.max(0, Math.min(PALETTE_NAMES.length - 1, Math.floor(c)))];
+          showToast(`${colorName} joined`);
+        }
+      },
+      onLiveBatch: (batch) => {
+        if (!seenLiveUsers.has(batch.u)) {
+          seenLiveUsers.add(batch.u);
+          if (qrModeRef.current === "invite") {
+            setQrMode("dismissed");
+          }
+        }
+      },
+    });
     let stopPoll: (() => void) | null = null;
     let cancelled = false;
 
@@ -102,7 +128,7 @@ export default function ScreenPage() {
       stopPoll?.();
       wakeLock?.release().catch(() => {});
     };
-  }, [sculpture]);
+  }, [sculpture, showToast]);
 
   // Freeze current canvas frame to Supabase Storage `snapshots` bucket (presenter key F)
   const handleFreeze = useCallback(async () => {
@@ -137,14 +163,18 @@ export default function ScreenPage() {
     }
   }, [showToast]);
 
-  // Presenter keyboard controls: Q (QR size), S (symmetry 3/1), H (hide overlay), F (freeze)
+  // Presenter keyboard controls: Q (toggle Join QR), C (corner QR), S (symmetry 3/1), H (hide overlay), F (freeze), Esc (dismiss QR)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const key = e.key.toLowerCase();
 
       if (key === "q") {
-        setQrMode((prev) => (prev === "invite" ? "label" : "invite"));
+        setQrMode((prev) => (prev === "invite" ? "dismissed" : "invite"));
+      } else if (key === "c") {
+        setQrMode((prev) => (prev === "corner" ? "dismissed" : "corner"));
+      } else if (key === "escape") {
+        setQrMode("dismissed");
       } else if (key === "s") {
         const next: 1 | 3 = sculpture.getSymmetry() === 3 ? 1 : 3;
         sculpture.setSymmetry(next);
@@ -166,7 +196,7 @@ export default function ScreenPage() {
   }, [sculpture, handleFreeze, showToast]);
 
   return (
-    <main className="relative h-screen w-screen overflow-hidden bg-[#030407] cursor-none select-none">
+    <main className="relative h-screen w-screen overflow-hidden bg-[#030407] select-none">
       <CablesStage
         sculpture={sculpture}
         onFrame={handleFrame}
@@ -184,21 +214,27 @@ export default function ScreenPage() {
       {/* HTML overlay above the WebGL canvas */}
       {overlayVisible && (
         <div className="pointer-events-none fixed inset-0 z-20">
-          {/* Invite state: centered large QR (~45vh) + "Scan. Tilt. Glow." (~7vh) */}
+          {/* Invite state: centered large QR (~45vh) + clean "Join" heading; auto-dismisses on phone scan */}
           {qrMode === "invite" && qrDataUrl && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-[3.5vh] bg-[radial-gradient(circle,rgba(3,4,7,0.68)_0%,rgba(3,4,7,0.22)_42%,transparent_72%)] px-[5vw]">
+            <div
+              className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-[3vh] bg-[radial-gradient(circle,rgba(3,4,7,0.72)_0%,rgba(3,4,7,0.28)_44%,transparent_74%)] px-[5vw]"
+              onClick={() => setQrMode("dismissed")}
+            >
               <p
                 className="font-medium tracking-[0.04em] text-white/95 drop-shadow-[0_4px_28px_rgba(0,0,0,0.85)]"
                 style={{ fontSize: "7vh", lineHeight: 1.05 }}
               >
-                Scan. Tilt. Glow.
+                Join
               </p>
 
-              <div className="rounded-2xl bg-white p-[1.8vh] shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
+              <div
+                className="rounded-2xl bg-white p-[1.8vh] shadow-[0_24px_80px_rgba(0,0,0,0.85)]"
+                onClick={(e) => e.stopPropagation()}
+              >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={qrDataUrl}
-                  alt="Scan to draw on Supaglow"
+                  alt="Scan to join Supaglow"
                   className="block aspect-square"
                   style={{
                     height: "45vh",
@@ -211,7 +247,7 @@ export default function ScreenPage() {
               {shortUrl && (
                 <p
                   className="font-mono tracking-[0.08em] text-white/75 drop-shadow-[0_2px_16px_rgba(0,0,0,0.9)]"
-                  style={{ fontSize: "2.6vh" }}
+                  style={{ fontSize: "2.4vh" }}
                 >
                   {shortUrl}
                 </p>
@@ -219,14 +255,38 @@ export default function ScreenPage() {
             </div>
           )}
 
-          {/* Label state: corner QR (~20vh) bottom right */}
-          {qrMode === "label" && qrDataUrl && (
-            <div className="absolute bottom-[5vh] right-[4vw] flex flex-col items-end gap-[1.2vh]">
-              <div className="rounded-xl bg-white p-[1vh] shadow-[0_12px_40px_rgba(0,0,0,0.8)]">
+          {/* Dismissed state: unobstructed sculpture + sleek bottom-right Join pill to reopen QR anytime */}
+          {qrMode === "dismissed" && (
+            <div className="pointer-events-auto absolute bottom-[5vh] right-[4vw]">
+              <button
+                type="button"
+                onClick={() => setQrMode("invite")}
+                className="inline-flex cursor-pointer items-center gap-2.5 rounded-full border border-white/20 bg-black/55 px-5 py-2.5 text-xs font-medium tracking-[0.2em] text-white/90 uppercase backdrop-blur-md transition hover:border-white/45 hover:bg-black/75"
+              >
+                <span className="inline-grid h-3.5 w-3.5 grid-cols-2 gap-[2px] opacity-85">
+                  <span className="rounded-[1px] bg-white" />
+                  <span className="rounded-[1px] bg-white" />
+                  <span className="rounded-[1px] bg-white" />
+                  <span className="rounded-[1px] border border-white/80" />
+                </span>
+                Join
+              </button>
+            </div>
+          )}
+
+          {/* Optional corner QR state (key C) for sustained crowd onboarding */}
+          {qrMode === "corner" && qrDataUrl && (
+            <div className="pointer-events-auto absolute bottom-[5vh] right-[4vw] flex flex-col items-end gap-[1.2vh]">
+              <button
+                type="button"
+                onClick={() => setQrMode("dismissed")}
+                className="cursor-pointer rounded-xl bg-white p-[1vh] shadow-[0_12px_40px_rgba(0,0,0,0.8)] transition hover:scale-[1.02]"
+                title="Click to dismiss QR"
+              >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={qrDataUrl}
-                  alt="Scan to draw on Supaglow"
+                  alt="Scan to join Supaglow"
                   className="block aspect-square"
                   style={{
                     height: "20vh",
@@ -234,12 +294,10 @@ export default function ScreenPage() {
                     imageRendering: "pixelated",
                   }}
                 />
-              </div>
-              {shortUrl && (
-                <p className="font-mono text-xs tracking-[0.14em] text-white/65">
-                  {shortUrl}
-                </p>
-              )}
+              </button>
+              <p className="text-xs font-medium tracking-[0.2em] text-white/75 uppercase">
+                Join
+              </p>
             </div>
           )}
 
@@ -254,7 +312,7 @@ export default function ScreenPage() {
         </div>
       )}
 
-      {/* Brief subtle presenter toast (symmetry / freeze) */}
+      {/* Brief subtle presenter toast (join / symmetry / freeze) */}
       {toast && (
         <div className="pointer-events-none fixed top-[4vh] right-[4vw] z-40 rounded-full border border-white/15 bg-black/70 px-4 py-1.5 text-xs tracking-[0.16em] text-white/85 uppercase backdrop-blur-md">
           {toast}
