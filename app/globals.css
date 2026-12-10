@@ -12,6 +12,66 @@
   --font-mono: var(--font-geist-mono);
 }
 
+/* Gallery (/gallery): the room with the lights back on. */
+.afterglow {
+  --milk: #ede3fb;
+  --ink: #2512cf;
+  --ink-deep: #170b66;
+  --ink-soft: color-mix(in oklch, var(--ink-deep) 70%, var(--milk));
+  --ink-line: color-mix(in oklch, var(--ink) 22%, transparent);
+  --plate: #06060d;
+  background: var(--milk);
+  color: var(--ink-deep);
+}
+
+.afterglow ::selection {
+  background: var(--ink);
+  color: var(--milk);
+}
+
+.afterglow-display {
+  font-family: var(--font-fraunces), ui-serif, Georgia, serif;
+  font-variation-settings: "SOFT" 100;
+}
+
+.afterglow-dot {
+  font-family: var(--font-doto), ui-monospace, monospace;
+  font-variation-settings: "ROND" 100;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes plateIn {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.plate-in {
+  animation: plateIn 700ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+@keyframes plateWait {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.plate-wait {
+  animation: plateWait 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plate-in,
+  .plate-wait {
+    animation: none;
+  }
+}
+
 html,
 body {
   background: #030407;
