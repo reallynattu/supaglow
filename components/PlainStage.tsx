@@ -3,11 +3,9 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
 import * as THREE from "three";
 import {
-  BlendFunction,
   BloomEffect,
   EffectComposer,
   EffectPass,
-  NoiseEffect,
   RenderPass,
   ToneMappingEffect,
   ToneMappingMode,
@@ -23,26 +21,56 @@ export type StageProps = {
   className?: string;
 };
 
+// Seconds a fresh point stays fully lit, then the time constant of its cooling into the resting sculpture.
+// Both shorten as more people draw at once, so a full room shows comets instead of a wall of light.
+const HEAT_HOLD_SEC = 1.2;
+const HEAT_TAU_SEC = 4.5;
+
+// Spline detail: one subdivision per this many world units of chord, capped per span
+const SPLINE_SEG = 0.035;
+const SPLINE_SEG_DENSE = 0.055;
+const SPLINE_MAX_SUB = 8;
+
+/**
+ * One geometry, two passes:
+ * - REST: every stroke as a fine saturated thread, max-blended so crossings never pile up into white
+ * - LIVE: only recently drawn points, additive with a white-hot core, wide enough to feed the bloom
+ * A point's heat decays in the shader from its birth time, so cooling needs no geometry rebuild.
+ */
 const RIBBON_VERT = /* glsl */ `
+  uniform float uTime;
+  uniform float uHold;
+  uniform float uTau;
   uniform float uWidth;
+  uniform float uGain;
   uniform float uMinPx;
+  uniform float uCamDist;
   uniform vec2 uRes;
 
   attribute vec3 aTangent;
-  attribute vec2 aParam; // x = progress 0..1 (tail..head), y = side -1..1
+  attribute vec4 aParam; // x = side -1..1, y = points from tail, z = points to head, w = pressure 0.2..1
+  attribute float aBirth; // second this point was drawn, on the uTime clock
 
   varying float vSide;
   varying float vGlow;
-  varying float vU;
+  varying float vHeat;
 
   void main() {
-    float u = aParam.x;
-    float side = aParam.y;
+    float side = aParam.x;
+    float tailDist = aParam.y;
+    float headDist = aParam.z;
+    float pressure = aParam.w;
 
-    float tailTaper = 0.25 + 0.75 * smoothstep(0.0, 0.28, u);
-    float headSwell = 1.0 + 1.25 * pow(u, 10.0);
-    float tipPinch = 0.35 + 0.65 * smoothstep(1.0, 0.985, u);
-    float w = uWidth * tailTaper * headSwell * tipPinch;
+    float age = max(0.0, uTime - aBirth);
+    float heat = exp(-max(0.0, age - uHold) / uTau);
+
+    // Ends ease in over a few points; short dabs ease over their own length so they never read as ticks
+    float fadeLen = clamp(0.4 * (tailDist + headDist), 0.75, 6.0);
+    float tailEase = smoothstep(0.0, fadeLen, tailDist);
+    float headEase = smoothstep(0.0, fadeLen, headDist);
+    // Tips narrow a little and dissolve over the last sample, which reads as a round end at any tessellation
+    float capRound = smoothstep(0.0, 1.4, headDist) * smoothstep(0.0, 1.4, tailDist);
+    float tipFade = smoothstep(0.0, 0.7, headDist);
 
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     vec3 Tv = normalize(mat3(modelViewMatrix) * aTangent);
@@ -51,37 +79,66 @@ const RIBBON_VERT = /* glsl */ `
     float plen = length(perp);
     vec3 sideDir = plen > 1e-4 ? perp / plen : vec3(1.0, 0.0, 0.0);
 
-    float pxPerUnit = uRes.y * projectionMatrix[1][1] / (2.0 * max(-mv.z, 0.05));
-    float hw = max(0.5 * w, uMinPx / max(pxPerUnit, 1.0));
-    mv.xyz += sideDir * side * hw;
+    float dist = length(mv.xyz);
+    float depthT = smoothstep(-1.0, 1.0, dist - uCamDist); // 0 nearest point of the orb, 1 farthest
 
+    #ifdef LIVE_PASS
+      float spark = exp(-age * 2.6); // the moving tip
+      float speedCurve = pow(clamp(pressure, 0.05, 1.0), 1.3);
+      // Dramatic velocity-driven thickness: fine glowing thread when slow, bold sweeping neon when fast
+      float w = uWidth * (0.26 + 2.35 * speedCurve) * (0.35 + 0.65 * sqrt(heat)) * (1.0 + 0.35 * spark);
+      w *= (0.3 + 0.7 * tailEase) * (0.5 + 0.5 * capRound);
+      float glow = uGain * (0.78 + 0.58 * speedCurve) * (heat + 0.95 * spark) * tailEase * tipFade * mix(1.0, 0.5, depthT);
+      // Cooled points collapse to zero width, so the resting bulk of the sculpture costs this pass no fill
+      float live = step(0.004, heat);
+      w *= live;
+      glow *= live;
+    #else
+      float speedCurve = pow(clamp(pressure, 0.05, 1.0), 1.3);
+      float w = uWidth * (0.32 + 2.05 * speedCurve);
+      w *= (0.3 + 0.7 * tailEase) * (0.3 + 0.7 * mix(headEase, 1.0, heat)) * (0.5 + 0.5 * capRound);
+      float glow = uGain * (0.85 + 0.35 * speedCurve) * tailEase * mix(headEase, 1.0, heat) * tipFade * mix(1.0, 0.2, depthT);
+    #endif
+
+    // Never thinner than uMinPx on screen; a thread that would be thinner dims instead, which reads as distance
+    float pxPerUnit = uRes.y * projectionMatrix[1][1] / (2.0 * max(-mv.z, 0.05));
+    float minHalf = uMinPx / max(pxPerUnit, 1.0);
+    float half_ = 0.5 * w;
+    #ifdef LIVE_PASS
+      float hw = half_ > 0.0 ? max(half_, minHalf) : 0.0;
+    #else
+      float hw = max(half_, minHalf);
+    #endif
+    glow *= min(1.0, half_ / minHalf);
+
+    mv.xyz += sideDir * side * hw;
     gl_Position = projectionMatrix * mv;
 
-    float tailFade = pow(u, 1.95);
-    float headBoost = pow(u, 22.0);
-    float dist = length(mv.xyz);
-    float depthFade = exp(-0.26 * max(0.0, dist - 2.0));
-
     vSide = side;
-    vU = u;
-    vGlow = (0.06 + 0.92 * tailFade + 2.8 * headBoost) * depthFade;
+    vGlow = glow;
+    vHeat = heat;
   }
 `;
 
 const RIBBON_FRAG = /* glsl */ `
   uniform vec3 uColor;
-  uniform float uGain;
 
   varying float vSide;
   varying float vGlow;
-  varying float vU;
+  varying float vHeat;
 
   void main() {
     float d = abs(vSide);
-    float core = exp(-d * d * 4.2) * smoothstep(1.0, 0.72, d);
-    float hot = smoothstep(0.4, 0.0, d) * (0.28 + 0.6 * pow(vU, 14.0));
-    vec3 col = mix(uColor, vec3(1.0, 0.98, 0.96), hot) * core * vGlow * uGain;
-    gl_FragColor = vec4(col, 1.0);
+    float body = exp(-d * d * 4.0) * smoothstep(1.0, 0.7, d);
+    #ifdef LIVE_PASS
+      float core = exp(-d * d * 20.0);
+      // Colour carries the stroke; only the very centre of a fresh one runs white-hot
+      vec3 col = mix(uColor, vec3(1.0, 0.97, 0.93), core * 0.5 * vHeat);
+      col *= body * (1.0 + 0.6 * core * vHeat);
+    #else
+      vec3 col = uColor * body;
+    #endif
+    gl_FragColor = vec4(col * vGlow, 1.0);
   }
 `;
 
@@ -130,11 +187,14 @@ const PULSE_FRAG = /* glsl */ `
 
 type ColorLayer = {
   geo: THREE.BufferGeometry;
-  mat: THREE.ShaderMaterial;
-  mesh: THREE.Mesh;
+  restMat: THREE.ShaderMaterial;
+  liveMat: THREE.ShaderMaterial;
+  restMesh: THREE.Mesh;
+  liveMesh: THREE.Mesh;
   pos: Float32Array;
   tan: Float32Array;
   param: Float32Array;
+  birth: Float32Array;
   idx: Uint32Array;
   capPts: number;
 };
@@ -154,48 +214,71 @@ function makePaletteLinearColor(hex: string): THREE.Color {
   return c;
 }
 
-function createColorLayer(hex: string, initialPts: number): ColorLayer {
-  const capPts = Math.max(512, initialPts);
-  const pos = new Float32Array(capPts * 2 * 3);
-  const tan = new Float32Array(capPts * 2 * 3);
-  const param = new Float32Array(capPts * 2 * 3);
-  const idx = new Uint32Array(capPts * 6);
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute("aTangent", new THREE.BufferAttribute(tan, 3));
-  geo.setAttribute("aParam", new THREE.BufferAttribute(param, 3));
-  geo.setIndex(new THREE.BufferAttribute(idx, 1));
-  geo.setDrawRange(0, 0);
-
-  const mat = new THREE.ShaderMaterial({
+function makeRibbonMaterial(color: THREE.Color, live: boolean): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
     vertexShader: RIBBON_VERT,
     fragmentShader: RIBBON_FRAG,
+    defines: live ? { LIVE_PASS: 1 } : {},
     uniforms: {
-      uColor: { value: makePaletteLinearColor(hex) },
-      uWidth: { value: 0.032 },
-      uMinPx: { value: 0.85 },
+      uColor: { value: color },
+      uTime: { value: 0 },
+      uHold: { value: HEAT_HOLD_SEC },
+      uTau: { value: HEAT_TAU_SEC },
+      uWidth: { value: live ? 0.036 : 0.014 },
       uGain: { value: 1.0 },
+      uMinPx: { value: 0.9 },
+      uCamDist: { value: 3.15 },
       uRes: { value: new THREE.Vector2(1280, 720) },
     },
-    blending: THREE.AdditiveBlending,
+    // Resting threads keep the brightest value per pixel; live strokes add light on top
+    blending: live ? THREE.AdditiveBlending : THREE.CustomBlending,
+    blendEquation: live ? THREE.AddEquation : THREE.MaxEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneFactor,
     transparent: true,
     depthTest: false,
     depthWrite: false,
     side: THREE.DoubleSide,
   });
-
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.frustumCulled = false;
-
-  return { geo, mat, mesh, pos, tan, param, idx, capPts };
 }
 
-// Reusable scratch buffers for Catmull-Rom spline subdivision (zero GC pressure per frame)
+function createColorLayer(hex: string, initialPts: number): ColorLayer {
+  const capPts = Math.max(512, initialPts);
+  const pos = new Float32Array(capPts * 2 * 3);
+  const tan = new Float32Array(capPts * 2 * 3);
+  const param = new Float32Array(capPts * 2 * 4);
+  const birth = new Float32Array(capPts * 2);
+  const idx = new Uint32Array(capPts * 6);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute("aTangent", new THREE.BufferAttribute(tan, 3));
+  geo.setAttribute("aParam", new THREE.BufferAttribute(param, 4));
+  geo.setAttribute("aBirth", new THREE.BufferAttribute(birth, 1));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  geo.setDrawRange(0, 0);
+
+  const color = makePaletteLinearColor(hex);
+  const restMat = makeRibbonMaterial(color, false);
+  const liveMat = makeRibbonMaterial(color, true);
+
+  const restMesh = new THREE.Mesh(geo, restMat);
+  restMesh.frustumCulled = false;
+  restMesh.renderOrder = 1;
+  const liveMesh = new THREE.Mesh(geo, liveMat);
+  liveMesh.frustumCulled = false;
+  liveMesh.renderOrder = 2;
+
+  return { geo, restMat, liveMat, restMesh, liveMesh, pos, tan, param, birth, idx, capPts };
+}
+
+// Reusable scratch buffers for spline subdivision (zero GC pressure per frame)
 let scratchX = new Float32Array(2048);
 let scratchY = new Float32Array(2048);
 let scratchZ = new Float32Array(2048);
 let scratchW = new Float32Array(2048);
+let scratchB = new Float32Array(2048);
+let scratchT = new Float32Array(2048);
 
 function ensureScratch(needed: number) {
   if (needed <= scratchX.length) return;
@@ -204,6 +287,8 @@ function ensureScratch(needed: number) {
   scratchY = new Float32Array(next);
   scratchZ = new Float32Array(next);
   scratchW = new Float32Array(next);
+  scratchB = new Float32Array(next);
+  scratchT = new Float32Array(next);
 }
 
 function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
@@ -218,16 +303,29 @@ function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): 
   );
 }
 
+/** Subdivisions for the span starting at point i: long fast flicks get more, slow detail gets one. */
+function spanSteps(pts: number[], i: number, segLen: number): number {
+  const a = i * 3;
+  const d = Math.hypot(pts[a + 3] - pts[a], pts[a + 4] - pts[a + 1], pts[a + 5] - pts[a + 2]);
+  const n = Math.ceil(d / segLen);
+  return n < 1 ? 1 : n > SPLINE_MAX_SUB ? SPLINE_MAX_SUB : n;
+}
+
 function updateColorLayer(
   layer: ColorLayer,
   ribbons: number[][],
   widths: number[][] | undefined,
-  subdiv: number,
+  births: number[][] | undefined,
+  baseSec: number,
+  segLen: number,
 ) {
   let totalPts = 0;
   for (let r = 0; r < ribbons.length; r++) {
-    const nPts = Math.floor(ribbons[r].length / 3);
-    if (nPts >= 2) totalPts += (nPts - 1) * subdiv + 1;
+    const pts = ribbons[r];
+    const nPts = Math.floor(pts.length / 3);
+    if (nPts < 2) continue;
+    for (let i = 0; i < nPts - 1; i++) totalPts += spanSteps(pts, i, segLen);
+    totalPts += 1;
   }
 
   if (totalPts < 2) {
@@ -241,28 +339,32 @@ function updateColorLayer(
     layer.capPts = nextCap;
     layer.pos = new Float32Array(nextCap * 2 * 3);
     layer.tan = new Float32Array(nextCap * 2 * 3);
-    layer.param = new Float32Array(nextCap * 2 * 3);
+    layer.param = new Float32Array(nextCap * 2 * 4);
+    layer.birth = new Float32Array(nextCap * 2);
     layer.idx = new Uint32Array(nextCap * 6);
     layer.geo.setAttribute("position", new THREE.BufferAttribute(layer.pos, 3));
     layer.geo.setAttribute("aTangent", new THREE.BufferAttribute(layer.tan, 3));
-    layer.geo.setAttribute("aParam", new THREE.BufferAttribute(layer.param, 3));
+    layer.geo.setAttribute("aParam", new THREE.BufferAttribute(layer.param, 4));
+    layer.geo.setAttribute("aBirth", new THREE.BufferAttribute(layer.birth, 1));
     layer.geo.setIndex(new THREE.BufferAttribute(layer.idx, 1));
   }
 
-  const { pos, tan, param, idx } = layer;
+  const { pos, tan, param, birth, idx } = layer;
   let vCursor = 0;
   let iCursor = 0;
 
   for (let r = 0; r < ribbons.length; r++) {
     const pts = ribbons[r];
     const ws = widths?.[r];
+    const bs = births?.[r];
     const nPts = Math.floor(pts.length / 3);
     if (nPts < 2) continue;
 
-    // Build smooth Catmull-Rom curve points into scratch buffers
-    const subCount = (nPts - 1) * subdiv + 1;
+    let subCount = 1;
+    for (let i = 0; i < nPts - 1; i++) subCount += spanSteps(pts, i, segLen);
     ensureScratch(subCount);
 
+    // Build the smooth curve into scratch buffers
     let outIdx = 0;
     for (let i = 0; i < nPts - 1; i++) {
       const i0 = Math.max(0, i - 1);
@@ -277,32 +379,51 @@ function updateColorLayer(
 
       const w1 = ws && i1 < ws.length ? ws[i1] : 0.55;
       const w2 = ws && i2 < ws.length ? ws[i2] : 0.55;
+      // Births are rebased to the stage clock so float32 keeps sub-frame precision for hours
+      const b1 = bs && i1 < bs.length ? Math.max(-1e4, bs[i1] - baseSec) : -1e4;
+      const b2 = bs && i2 < bs.length ? Math.max(-1e4, bs[i2] - baseSec) : -1e4;
 
-      const steps = i === nPts - 2 ? subdiv + 1 : subdiv;
+      // Strokes live on a shell around the orb's centre: hold the spline to that shell so a fast flick
+      // arcs around the orb instead of cutting a straight chord through it
+      const r1 = Math.hypot(x1, y1, z1);
+      const r2 = Math.hypot(x2, y2, z2);
+
+      const sub = spanSteps(pts, i, segLen);
+      const steps = i === nPts - 2 ? sub + 1 : sub;
       for (let s = 0; s < steps; s++) {
-        const t = s / subdiv;
+        const t = s / sub;
         if (s === 0) {
           scratchX[outIdx] = x1;
           scratchY[outIdx] = y1;
           scratchZ[outIdx] = z1;
-          scratchW[outIdx] = w1;
-        } else if (s === subdiv) {
+        } else if (s === sub) {
           scratchX[outIdx] = x2;
           scratchY[outIdx] = y2;
           scratchZ[outIdx] = z2;
-          scratchW[outIdx] = w2;
         } else {
-          scratchX[outIdx] = catmullRom(x0, x1, x2, x3, t);
-          scratchY[outIdx] = catmullRom(y0, y1, y2, y3, t);
-          scratchZ[outIdx] = catmullRom(z0, z1, z2, z3, t);
-          scratchW[outIdx] = w1 + (w2 - w1) * t;
+          let cx = catmullRom(x0, x1, x2, x3, t);
+          let cy = catmullRom(y0, y1, y2, y3, t);
+          let cz = catmullRom(z0, z1, z2, z3, t);
+          const cr = Math.hypot(cx, cy, cz);
+          if (cr > 0.05) {
+            const k = (r1 + (r2 - r1) * t) / cr;
+            cx *= k;
+            cy *= k;
+            cz *= k;
+          }
+          scratchX[outIdx] = cx;
+          scratchY[outIdx] = cy;
+          scratchZ[outIdx] = cz;
         }
+        scratchW[outIdx] = w1 + (w2 - w1) * t;
+        scratchB[outIdx] = b1 + (b2 - b1) * t;
+        scratchT[outIdx] = i + t;
         outIdx++;
       }
     }
 
     const baseVertex = vCursor;
-    const invSpan = 1 / Math.max(1, outIdx - 1);
+    const lastT = nPts - 1;
 
     for (let i = 0; i < outIdx; i++) {
       const x = scratchX[i];
@@ -327,8 +448,11 @@ function updateColorLayer(
         tz = 0;
       }
 
-      const u = i * invSpan;
+      const tailDist = scratchT[i];
+      const headDist = lastT - tailDist;
+      const born = scratchB[i];
       const pOff0 = vCursor * 3;
+      const qOff0 = vCursor * 4;
 
       // Left edge vertex (side = -1)
       pos[pOff0] = x;
@@ -337,21 +461,26 @@ function updateColorLayer(
       tan[pOff0] = tx;
       tan[pOff0 + 1] = ty;
       tan[pOff0 + 2] = tz;
-      param[pOff0] = u;
-      param[pOff0 + 1] = -1;
-      param[pOff0 + 2] = pressure;
+      param[qOff0] = -1;
+      param[qOff0 + 1] = tailDist;
+      param[qOff0 + 2] = headDist;
+      param[qOff0 + 3] = pressure;
+      birth[vCursor] = born;
 
       // Right edge vertex (side = +1)
       const pOff1 = pOff0 + 3;
+      const qOff1 = qOff0 + 4;
       pos[pOff1] = x;
       pos[pOff1 + 1] = y;
       pos[pOff1 + 2] = z;
       tan[pOff1] = tx;
       tan[pOff1 + 1] = ty;
       tan[pOff1 + 2] = tz;
-      param[pOff1] = u;
-      param[pOff1 + 1] = 1;
-      param[pOff1 + 2] = pressure;
+      param[qOff1] = 1;
+      param[qOff1 + 1] = tailDist;
+      param[qOff1 + 2] = headDist;
+      param[qOff1 + 3] = pressure;
+      birth[vCursor + 1] = born;
 
       vCursor += 2;
     }
@@ -373,6 +502,7 @@ function updateColorLayer(
   (layer.geo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
   (layer.geo.getAttribute("aTangent") as THREE.BufferAttribute).needsUpdate = true;
   (layer.geo.getAttribute("aParam") as THREE.BufferAttribute).needsUpdate = true;
+  (layer.geo.getAttribute("aBirth") as THREE.BufferAttribute).needsUpdate = true;
   if (layer.geo.index) layer.geo.index.needsUpdate = true;
   layer.geo.setDrawRange(0, iCursor);
 }
@@ -429,7 +559,7 @@ export function PlainStage({
       fragmentShader: FLOOR_FRAG,
       uniforms: {
         uColor: { value: new THREE.Color("#2b7fff") },
-        uStrength: { value: 0.22 },
+        uStrength: { value: 0.12 },
       },
       blending: THREE.AdditiveBlending,
       transparent: true,
@@ -437,15 +567,17 @@ export function PlainStage({
       depthWrite: false,
     });
     const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+    floorMesh.renderOrder = 0;
     floorMesh.rotation.x = -Math.PI / 2;
     floorMesh.position.y = -1.24;
     scene.add(floorMesh);
 
-    // One ribbon mesh layer per palette colour (8 draw calls total)
+    // One geometry per palette colour, drawn twice: resting threads, then live strokes (16 draw calls total)
     const initialCap = isCoarse ? 8192 : 24576;
     const layers = PALETTE.map((hex) => createColorLayer(hex, initialCap));
     for (const layer of layers) {
-      scene.add(layer.mesh);
+      scene.add(layer.restMesh);
+      scene.add(layer.liveMesh);
     }
 
     // Tap-to-pulse flashes (E3)
@@ -453,35 +585,35 @@ export function PlainStage({
     const activePulses: ActivePulse[] = [];
     let lastPulseN = 0;
 
-    // Post-processing bloom + vignette + subtle film grain + ACES tone mapping
+    // Post-processing: bloom fed only by live strokes, vignette, ACES tone mapping, dithered output
     let composer: EffectComposer | null = null;
     try {
       composer = new EffectComposer(renderer, {
         frameBufferType: THREE.HalfFloatType,
+        multisampling: isCoarse ? 0 : 4,
       });
       composer.addPass(new RenderPass(scene, camera));
 
       const bloom = new BloomEffect({
         mipmapBlur: true,
-        luminanceThreshold: 0.08,
-        luminanceSmoothing: 0.28,
-        intensity: 1.35,
-        radius: 0.8,
+        luminanceThreshold: 0.5,
+        luminanceSmoothing: 0.3,
+        intensity: 1.15,
+        radius: 0.78,
         levels: isCoarse ? 5 : 7,
       });
       const vignette = new VignetteEffect({
         offset: 0.3,
-        darkness: 0.56,
+        darkness: 0.6,
       });
       const tone = new ToneMappingEffect({
         mode: ToneMappingMode.ACES_FILMIC,
       });
-      const noise = new NoiseEffect({
-        blendFunction: BlendFunction.OVERLAY,
-      });
-      noise.blendMode.opacity.value = isCoarse ? 0.03 : 0.06;
 
-      composer.addPass(new EffectPass(camera, bloom, vignette, tone, noise));
+      const effects = new EffectPass(camera, bloom, vignette, tone);
+      // Half-LSB dither instead of film grain: hides banding in the dark gradients without visible noise
+      effects.dithering = true;
+      composer.addPass(effects);
     } catch {
       composer = null;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -507,7 +639,8 @@ export function PlainStage({
       const drawW = w * pr;
       const drawH = h * pr;
       for (const layer of layers) {
-        layer.mat.uniforms.uRes.value.set(drawW, drawH);
+        layer.restMat.uniforms.uRes.value.set(drawW, drawH);
+        layer.liveMat.uniforms.uRes.value.set(drawW, drawH);
       }
     }
 
@@ -515,8 +648,81 @@ export function PlainStage({
     window.addEventListener("resize", fitSize);
 
     const startTime = performance.now();
+    const startSec = startTime / 1000;
     let lastFrameMs = startTime;
     let firstFrame = true;
+    let crowd = 1;
+
+    // Interactive camera orbit (drag to spin with inertia, subtle mouse parallax, scroll to zoom)
+    const orbit = {
+      dragging: false,
+      pointerId: -1,
+      lastX: 0,
+      lastY: 0,
+      userYaw: 0,
+      userPitch: 0,
+      velYaw: 0,
+      velPitch: 0,
+      zoomTarget: 1,
+      zoom: 1,
+      hoverX: 0,
+      hoverY: 0,
+      smoothHoverX: 0,
+      smoothHoverY: 0,
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      orbit.dragging = true;
+      orbit.pointerId = e.pointerId;
+      orbit.lastX = e.clientX;
+      orbit.lastY = e.clientY;
+      orbit.velYaw = 0;
+      orbit.velPitch = 0;
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {}
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      orbit.hoverX = (e.clientX / w - 0.5) * 2;
+      orbit.hoverY = (e.clientY / h - 0.5) * 2;
+
+      if (!orbit.dragging || e.pointerId !== orbit.pointerId) return;
+      const dx = e.clientX - orbit.lastX;
+      const dy = e.clientY - orbit.lastY;
+      orbit.lastX = e.clientX;
+      orbit.lastY = e.clientY;
+
+      const dYaw = -dx * 0.0068;
+      const dPitch = dy * 0.0055;
+      orbit.userYaw += dYaw;
+      orbit.userPitch = Math.max(-0.92, Math.min(0.92, orbit.userPitch + dPitch));
+      orbit.velYaw = dYaw * 48;
+      orbit.velPitch = dPitch * 48;
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!orbit.dragging || e.pointerId !== orbit.pointerId) return;
+      orbit.dragging = false;
+      orbit.pointerId = -1;
+      try {
+        canvas.releasePointerCapture(e.pointerId);
+      } catch {}
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const delta = Math.max(-120, Math.min(120, e.deltaY));
+      orbit.zoomTarget = Math.max(0.76, Math.min(1.38, orbit.zoomTarget + delta * 0.0008));
+    };
+
+    canvas.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    canvas.addEventListener("wheel", onWheel, { passive: true });
 
     function renderOnce(dtSec: number) {
       if (composer) {
@@ -554,28 +760,31 @@ export function PlainStage({
       onFrameRef.current?.(frame);
 
       let totalRibbons = 0;
+      let totalSrcPts = 0;
       for (let k = 0; k < layers.length; k++) {
-        totalRibbons += frame.ribbons[k].length;
+        const colourRibbons = frame.ribbons[k];
+        totalRibbons += colourRibbons.length;
+        for (let r = 0; r < colourRibbons.length; r++) totalSrcPts += colourRibbons[r].length;
       }
-      const subdiv = totalRibbons > 40 ? 2 : 3;
+      totalSrcPts /= 3;
+      const segLen = totalSrcPts > 60000 ? SPLINE_SEG_DENSE : SPLINE_SEG;
 
       for (let k = 0; k < layers.length; k++) {
         if (firstFrame || frame.changed[k]) {
-          updateColorLayer(layers[k], frame.ribbons[k], frame.widths?.[k], subdiv);
+          updateColorLayer(
+            layers[k],
+            frame.ribbons[k],
+            frame.widths?.[k],
+            frame.births?.[k],
+            startSec,
+            segLen,
+          );
         }
       }
       firstFrame = false;
 
-      // Auto-gain and sleek width scaling so 5 ribbons glow richly and 60+ keep jewel-like color
-      const gain = 1.12 / Math.pow(Math.max(1, totalRibbons / 12), 0.68);
-      const width = totalRibbons > 45 ? 0.022 : 0.03;
-      for (let k = 0; k < layers.length; k++) {
-        layers[k].mat.uniforms.uGain.value = gain;
-        layers[k].mat.uniforms.uWidth.value = width;
-      }
-
       // Gentle energy-reactive floor reflection
-      floorMat.uniforms.uStrength.value = 0.16 + frame.energy * 0.18;
+      floorMat.uniforms.uStrength.value = 0.08 + frame.energy * 0.12;
 
       // Spawn tap-to-pulse glow flash when a phone taps
       if (frame.pulseN !== lastPulseN) {
@@ -594,23 +803,66 @@ export function PlainStage({
           side: THREE.DoubleSide,
         });
         const pMesh = new THREE.Mesh(pulseGeo, pMat);
+        pMesh.renderOrder = 3;
         pMesh.position.set(frame.pulsePos[0], frame.pulsePos[1], frame.pulsePos[2]);
         scene.add(pMesh);
         activePulses.push({ mesh: pMesh, mat: pMat, startSec: t });
       }
 
-      // Camera: slow 90s orbit, eye slightly below centre, gentle breathing zoom
-      const orbitAngle = t * ((Math.PI * 2) / 90);
-      const portraitBoost = camera.aspect < 1 ? 1 / Math.max(0.55, camera.aspect) * 0.72 : 1;
-      const dist = (3.15 + 0.16 * Math.sin(t * 0.11) - frame.energy * 0.12) * portraitBoost;
-      const camY = -0.22 + 0.14 * Math.sin(t * 0.07);
+      // Interactive camera: slow 90s base orbit + inertial drag-to-spin + gentle cursor parallax + scroll zoom
+      if (!orbit.dragging) {
+        const damp = Math.exp(-dtSec * 3.8);
+        orbit.userYaw += orbit.velYaw * dtSec;
+        orbit.userPitch = Math.max(-0.92, Math.min(0.92, orbit.userPitch + orbit.velPitch * dtSec));
+        orbit.velYaw *= damp;
+        orbit.velPitch *= damp;
+        // Gently relax pitch back toward resting framing over time when idle
+        orbit.userPitch *= Math.exp(-dtSec * 0.18);
+      }
+      const smoothK = 1 - Math.exp(-dtSec * 6.5);
+      orbit.zoom += (orbit.zoomTarget - orbit.zoom) * smoothK;
+      orbit.smoothHoverX += (orbit.hoverX - orbit.smoothHoverX) * (1 - Math.exp(-dtSec * 3.5));
+      orbit.smoothHoverY += (orbit.hoverY - orbit.smoothHoverY) * (1 - Math.exp(-dtSec * 3.5));
 
+      const orbitAngle = t * ((Math.PI * 2) / 90) + orbit.userYaw + orbit.smoothHoverX * 0.08;
+      const baseElev = -0.07 + 0.045 * Math.sin(t * 0.07);
+      const elev = Math.max(-1.05, Math.min(1.05, baseElev + orbit.userPitch - orbit.smoothHoverY * 0.06));
+      const portraitBoost = camera.aspect < 1 ? (1 / Math.max(0.55, camera.aspect)) * 0.72 : 1;
+      const dist =
+        (3.15 + 0.16 * Math.sin(t * 0.11) - frame.energy * 0.12) *
+        portraitBoost *
+        orbit.zoom;
+
+      const cosE = Math.cos(elev);
       camera.position.set(
-        Math.sin(orbitAngle) * dist,
-        camY,
-        Math.cos(orbitAngle) * dist,
+        Math.sin(orbitAngle) * cosE * dist,
+        Math.sin(elev) * dist,
+        Math.cos(orbitAngle) * cosE * dist,
       );
       camera.lookAt(0, 0.04, 0);
+
+      // A crowded sculpture rests a little quieter so live strokes keep their lead. When many people draw
+      // at once the live pass dims and its trails shorten, so the room reads as comets, not a white ball.
+      const liveTarget = Math.max(1, (frame.live ?? 0) / 6);
+      crowd += (liveTarget - crowd) * (1 - Math.exp(-dtSec * 1.5));
+      const restGain = 0.32 / Math.pow(Math.max(1, totalRibbons / 60), 0.2);
+      const liveGain = 0.95 / Math.pow(crowd, 0.4);
+      const trail = 1 / Math.sqrt(crowd);
+      const camDist = camera.position.length();
+      for (let k = 0; k < layers.length; k++) {
+        const rest = layers[k].restMat.uniforms;
+        const live = layers[k].liveMat.uniforms;
+        rest.uTime.value = t;
+        live.uTime.value = t;
+        rest.uHold.value = HEAT_HOLD_SEC * trail;
+        live.uHold.value = HEAT_HOLD_SEC * trail;
+        rest.uTau.value = HEAT_TAU_SEC * trail;
+        live.uTau.value = HEAT_TAU_SEC * trail;
+        rest.uCamDist.value = camDist;
+        live.uCamDist.value = camDist;
+        rest.uGain.value = restGain;
+        live.uGain.value = liveGain;
+      }
 
       // Update active pulses (face camera, swell 1s then remove)
       for (let i = activePulses.length - 1; i >= 0; i--) {
@@ -637,6 +889,11 @@ export function PlainStage({
       disposed = true;
       window.cancelAnimationFrame(rafId);
       window.removeEventListener("resize", fitSize);
+      canvas.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      canvas.removeEventListener("wheel", onWheel);
       if (captureRef) captureRef.current = null;
       for (const p of activePulses) {
         scene.remove(p.mesh);
@@ -647,7 +904,8 @@ export function PlainStage({
       floorMat.dispose();
       for (const layer of layers) {
         layer.geo.dispose();
-        layer.mat.dispose();
+        layer.restMat.dispose();
+        layer.liveMat.dispose();
       }
       if (composer) composer.dispose();
       renderer.dispose();
@@ -657,7 +915,10 @@ export function PlainStage({
   return (
     <canvas
       ref={canvasRef}
-      className={className ?? "fixed inset-0 h-full w-full block bg-[#030407]"}
+      className={
+        className ??
+        "fixed inset-0 h-full w-full block bg-[#030407] cursor-grab active:cursor-grabbing touch-none"
+      }
     />
   );
 }

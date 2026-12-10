@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CablesStage } from "@/components/CablesStage";
-import { createFeed, subscribeJoinEvents } from "@/lib/feed";
+import { createFeed } from "@/lib/feed";
 import { PALETTE, PALETTE_NAMES } from "@/lib/protocol";
 import { createSculpture, type Frame, type Sculpture } from "@/lib/sculpture";
 
@@ -17,11 +17,16 @@ export default function HomePage() {
   const [count, setCount] = useState(0);
   const [isMobile, setIsMobile] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
+  const qrOpenRef = useRef(false);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [shortUrl, setShortUrl] = useState("");
   const [joinedNotice, setJoinedNotice] = useState<{ color: string; name: string } | null>(
     null,
   );
+
+  useEffect(() => {
+    qrOpenRef.current = qrOpen;
+  }, [qrOpen]);
 
   const handleFrame = useCallback((frame: Frame) => {
     if (frame.count !== lastCountRef.current) {
@@ -55,7 +60,8 @@ export default function HomePage() {
       .catch(() => {});
   }, []);
 
-  // History + 2 s polling only (zero persistent WebSockets on /)
+  // History + 2 s gap-filler poll, plus real-time live broadcast on desktop so strokes glide smoothly
+  // (mobile visitors stay strictly zero-WebSocket and jump straight to /draw on Join)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const demoParam = params.get("demo");
@@ -66,9 +72,29 @@ export default function HomePage() {
       }
     }
 
+    const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
     const feed = createFeed(sculpture);
     let stopPoll: (() => void) | null = null;
+    let unsubLive: (() => void) | null = null;
+    let dismissTimer: number | null = null;
     let cancelled = false;
+
+    if (!coarse) {
+      unsubLive = feed.subscribeLive({
+        onJoin: (payload) => {
+          if (!qrOpenRef.current) return;
+          const c = Math.max(0, Math.min(PALETTE.length - 1, Math.floor(payload.c)));
+          setJoinedNotice({ color: PALETTE[c], name: PALETTE_NAMES[c] });
+          if (dismissTimer === null) {
+            dismissTimer = window.setTimeout(() => {
+              dismissTimer = null;
+              setQrOpen(false);
+              setJoinedNotice(null);
+            }, 450);
+          }
+        },
+      });
+    }
 
     feed.loadHistory().finally(() => {
       if (!cancelled) {
@@ -78,26 +104,15 @@ export default function HomePage() {
 
     return () => {
       cancelled = true;
+      unsubLive?.();
       stopPoll?.();
+      if (dismissTimer !== null) window.clearTimeout(dismissTimer);
     };
   }, [sculpture]);
 
-  // While the desktop Join QR modal is open, listen for scan (EVENT_JOIN) and auto-dismiss immediately
+  // Dismiss desktop Join QR modal with Escape
   useEffect(() => {
     if (!qrOpen) return;
-
-    let dismissTimer: number | null = null;
-    const unsub = subscribeJoinEvents((payload) => {
-      const c = Math.max(0, Math.min(PALETTE.length - 1, Math.floor(payload.c)));
-      setJoinedNotice({ color: PALETTE[c], name: PALETTE_NAMES[c] });
-      if (dismissTimer === null) {
-        dismissTimer = window.setTimeout(() => {
-          setQrOpen(false);
-          setJoinedNotice(null);
-        }, 450);
-      }
-    });
-
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setQrOpen(false);
@@ -105,12 +120,7 @@ export default function HomePage() {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-
-    return () => {
-      unsub();
-      window.removeEventListener("keydown", onKeyDown);
-      if (dismissTimer !== null) window.clearTimeout(dismissTimer);
-    };
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [qrOpen]);
 
   function handleJoinClick() {

@@ -115,17 +115,18 @@ export function createBrush(userId: string): Brush {
 
     // Subtle outward bloom on bold sweeping gestures
     const angularSpeed = Math.hypot(velLon * Math.cos(lat), velLat);
-    const speedNorm = clamp(angularSpeed / 2.2, 0, 1);
-    const r = getRadius(speedNorm * 0.06);
+    const speedNorm = clamp(angularSpeed / 1.9, 0, 1);
+    const r = getRadius(speedNorm * 0.08);
 
     const cosLat = Math.cos(lat);
     const x = r * cosLat * Math.cos(lon);
     const y = r * Math.sin(lat);
     const z = r * cosLat * Math.sin(lon);
 
-    // Calligraphic width: sleek silk when gliding slowly, bold luminous swell on fast curves
-    const targetW = clamp(0.24 + 0.48 * mag + 0.28 * speedNorm, 0.22, 1.0);
-    smoothW += (targetW - smoothW) * (1 - Math.exp(-dt * 8));
+    // Wide dynamic calligraphic width (0.12..1.0): hair-thin when slow, bold thick ribbon on fast sweeps
+    const targetW = clamp(0.12 + 0.88 * Math.pow(speedNorm, 0.85), 0.12, 1.0);
+    const wEase = targetW > smoothW ? 1 - Math.exp(-dt * 14) : 1 - Math.exp(-dt * 5.5);
+    smoothW += (targetW - smoothW) * wEase;
 
     return { x, y, z, w: smoothW };
   }
@@ -140,7 +141,7 @@ export function createBrush(userId: string): Brush {
       clamp(Math.round(pt.x * Q), -Q, Q),
       clamp(Math.round(pt.y * Q), -Q, Q),
       clamp(Math.round(pt.z * Q), -Q, Q),
-      clamp(Math.round(pt.w * Q), 150, Q),
+      clamp(Math.round(pt.w * Q), 100, Q),
     ];
   }
 

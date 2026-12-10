@@ -10,8 +10,10 @@ import {
 export type Frame = {
   ribbons: number[][][]; // [colour 0..7][ribbon][x,y,z, x,y,z, ...] world units, symmetry copies included
   widths: number[][][]; // [colour 0..7][ribbon][w0,w1, ...] calligraphic width 0.2..1.0 parallel to ribbons
+  births: number[][][]; // [colour 0..7][ribbon][t0,t1, ...] second each point was drawn, on the tick clock (nowMs / 1000); COLD_BIRTH for history
   changed: boolean[]; // per colour: did its data change since the last tick
   count: number; // real unique users seen in last 6 s
+  live: number; // ribbons being drawn right now (users and bots, symmetry copies included)
   energy: number; // 0..1 smoothed recent activity
   pulsePos: [number, number, number];
   pulseN: number;
@@ -33,12 +35,14 @@ type RibbonTrack = {
   c: number;
   pts: number[]; // flat [x,y,z, ...] world units
   ws: number[]; // parallel width per point (<= 0 marks a pen-up break before this point)
+  bs: number[]; // parallel birth second per point (COLD_BIRTH for history)
   queuePts: number[]; // flat [x,y,z, ...] awaiting playback
   queueWs: number[]; // parallel widths awaiting playback
   seenSeq: Set<number>;
   minSeq: number;
   maxSeq: number;
   lastActiveAt: number;
+  lastEmitAt: number; // tick ms of the last point released onto the ribbon (0 = never)
   emitCarry: number;
 };
 
@@ -48,6 +52,8 @@ type BotRibbon = {
   brush: Brush;
   pts: number[];
   ws: number[];
+  bs: number[];
+  nextPt: { x: number; y: number; z: number; w: number };
   emitCarry: number;
   simT: number;
   f1: number;
@@ -60,11 +66,15 @@ type BotRibbon = {
 
 const NUM_COLORS = PALETTE.length;
 const ACTIVE_WINDOW_MS = 6000;
+const LIVE_WINDOW_MS = 2000;
 const COS120 = -0.5;
 const SIN120 = Math.sqrt(3) / 2;
 const COS240 = -0.5;
 const SIN240 = -Math.sqrt(3) / 2;
 const MAX_STEP_SQ = 0.34 * 0.34;
+
+/** Birth second given to points loaded from history: long cooled, so they render as resting strokes. */
+export const COLD_BIRTH = -1e5;
 
 function rotateY(src: number[], cosA: number, sinA: number): number[] {
   const out = new Array<number>(src.length);
@@ -82,15 +92,16 @@ function rotateY(src: number[], cosA: number, sinA: number): number[] {
 type PreparedSegment = {
   pts: number[];
   ws: number[];
+  bs: number[];
 };
 
 /**
  * Split a track into clean continuous ribbon segments on:
  * - explicit pen-up breaks (ws[idx] === 0 sentinel from finger draw)
  * - large spatial jumps (> 0.34 world units across reloads / dropped batches)
- * Then apply a single gentle interior smoothing pass so fast hand flicks read as silky calligraphy.
+ * Then apply two gentle interior smoothing passes so fast hand flicks read as silky calligraphy.
  */
-function prepareTrackSegments(pts: number[], ws: number[]): PreparedSegment[] {
+function prepareTrackSegments(pts: number[], ws: number[], bs: number[]): PreparedSegment[] {
   const nPts = Math.min(Math.floor(pts.length / 3), ws.length);
   if (nPts < 2) return [];
 
@@ -110,14 +121,14 @@ function prepareTrackSegments(pts: number[], ws: number[]): PreparedSegment[] {
 
     if (isBreak || isJump) {
       if (i - startIdx >= 2) {
-        segments.push(smoothSegment(pts, ws, startIdx, i));
+        segments.push(smoothSegment(pts, ws, bs, startIdx, i));
       }
       startIdx = i;
     }
   }
 
   if (nPts - startIdx >= 2) {
-    segments.push(smoothSegment(pts, ws, startIdx, nPts));
+    segments.push(smoothSegment(pts, ws, bs, startIdx, nPts));
   }
 
   return segments;
@@ -126,12 +137,17 @@ function prepareTrackSegments(pts: number[], ws: number[]): PreparedSegment[] {
 function smoothSegment(
   srcPts: number[],
   srcWs: number[],
+  srcBs: number[],
   startIdx: number,
   endIdx: number,
 ): PreparedSegment {
   const count = endIdx - startIdx;
   const outPts = new Array<number>(count * 3);
   const outWs = new Array<number>(count);
+  const outBs = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    outBs[i] = srcBs[startIdx + i] ?? COLD_BIRTH;
+  }
 
   const s3 = startIdx * 3;
   const e3 = (endIdx - 1) * 3;
@@ -145,9 +161,9 @@ function smoothSegment(
   outPts[(count - 1) * 3 + 2] = srcPts[e3 + 2];
 
   // Start point may have w === 0 break sentinel: normalize it to match its neighbor
-  const w0 = srcWs[startIdx] > 0.001 ? srcWs[startIdx] : (srcWs[startIdx + 1] || 0.45);
-  outWs[0] = Math.max(0.2, Math.min(1, w0));
-  outWs[count - 1] = Math.max(0.2, Math.min(1, srcWs[endIdx - 1] || 0.5));
+  const w0 = srcWs[startIdx] > 0.001 ? srcWs[startIdx] : (srcWs[startIdx + 1] || 0.35);
+  outWs[0] = Math.max(0.1, Math.min(1, w0));
+  outWs[count - 1] = Math.max(0.1, Math.min(1, srcWs[endIdx - 1] || 0.45));
 
   for (let i = 1; i < count - 1; i++) {
     const k = (startIdx + i) * 3;
@@ -157,10 +173,30 @@ function smoothSegment(
     outPts[j + 2] = 0.2 * srcPts[k - 1] + 0.6 * srcPts[k + 2] + 0.2 * srcPts[k + 5];
 
     const wi = srcWs[startIdx + i];
-    outWs[i] = Math.max(0.2, Math.min(1, wi > 0.001 ? wi : 0.45));
+    const wPrev = srcWs[startIdx + i - 1] > 0.001 ? srcWs[startIdx + i - 1] : wi;
+    const wNext = srcWs[startIdx + i + 1] > 0.001 ? srcWs[startIdx + i + 1] : wi;
+    const wSmooth = 0.2 * wPrev + 0.6 * (wi > 0.001 ? wi : 0.35) + 0.2 * wNext;
+    outWs[i] = Math.max(0.1, Math.min(1, wSmooth));
   }
 
-  return { pts: outPts, ws: outWs };
+  // Second pass in place: takes the tremor out of tilt-drawn strokes without rounding off deliberate turns
+  let px = outPts[0];
+  let py = outPts[1];
+  let pz = outPts[2];
+  for (let i = 1; i < count - 1; i++) {
+    const j = i * 3;
+    const cx = outPts[j];
+    const cy = outPts[j + 1];
+    const cz = outPts[j + 2];
+    outPts[j] = 0.2 * px + 0.6 * cx + 0.2 * outPts[j + 3];
+    outPts[j + 1] = 0.2 * py + 0.6 * cy + 0.2 * outPts[j + 4];
+    outPts[j + 2] = 0.2 * pz + 0.6 * cz + 0.2 * outPts[j + 5];
+    px = cx;
+    py = cy;
+    pz = cz;
+  }
+
+  return { pts: outPts, ws: outWs, bs: outBs };
 }
 
 function sampleBotSteering(bot: BotRibbon, t: number): { xIn: number; yIn: number } {
@@ -174,7 +210,7 @@ function sampleBotSteering(bot: BotRibbon, t: number): { xIn: number; yIn: numbe
   return { xIn, yIn };
 }
 
-function createBot(index: number, prewarmSteps: number): BotRibbon {
+function createBot(index: number, prewarmSteps: number, nowSec: number): BotRibbon {
   const u = `~bot${index}`;
   const h = hashUserId(u);
   const c = index % NUM_COLORS;
@@ -186,6 +222,8 @@ function createBot(index: number, prewarmSteps: number): BotRibbon {
     brush,
     pts: [],
     ws: [],
+    bs: [],
+    nextPt: { x: 0, y: 0, z: 0, w: 0.45 },
     emitCarry: 0,
     simT: 0,
     f1: 0.14 + ((h & 0xff) / 255) * 0.14,
@@ -210,11 +248,19 @@ function createBot(index: number, prewarmSteps: number): BotRibbon {
     const pt = bot.brush.step(xIn, yIn, dt);
     bot.pts.push(pt.x, pt.y, pt.z);
     bot.ws.push(pt.w);
+    // Backdate the prewarmed trail so it has already cooled along its length
+    bot.bs.push(nowSec - (prewarmSteps - 1 - i) * dt);
   }
+  // Precompute 1-step lookahead for 60/120 FPS sub-point tip interpolation
+  bot.simT += dt;
+  const nextSteer = sampleBotSteering(bot, bot.simT);
+  bot.nextPt = bot.brush.step(nextSteer.xIn, nextSteer.yIn, dt);
+
   if (bot.ws.length > MAX_POINTS_PER_USER) {
     const drop = bot.ws.length - MAX_POINTS_PER_USER;
     bot.pts.splice(0, drop * 3);
     bot.ws.splice(0, drop);
+    bot.bs.splice(0, drop);
   }
   return bot;
 }
@@ -236,13 +282,15 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
   const dirtyColor = new Array<boolean>(NUM_COLORS).fill(true);
   const cachedRibbons: number[][][] = Array.from({ length: NUM_COLORS }, () => []);
   const cachedWidths: number[][][] = Array.from({ length: NUM_COLORS }, () => []);
+  const cachedBirths: number[][][] = Array.from({ length: NUM_COLORS }, () => []);
 
   function syncBotPool(desiredCount: number) {
     const target = Math.max(0, Math.min(120, Math.floor(desiredCount)));
     if (bots.length < target) {
       const prewarm = target > 12 ? 90 : 150;
       for (let i = bots.length; i < target; i++) {
-        const b = createBot(i, prewarm);
+        const nowSec = (lastTickMs > 0 ? lastTickMs : performance.now()) / 1000;
+        const b = createBot(i, prewarm, nowSec);
         bots.push(b);
         dirtyColor[b.c] = true;
       }
@@ -273,12 +321,14 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
         c,
         pts: [],
         ws: [],
+        bs: [],
         queuePts: [],
         queueWs: [],
         seenSeq: new Set<number>(),
         minSeq: batch.q,
         maxSeq: batch.q,
         lastActiveAt: instant ? 0 : performance.now(),
+        lastEmitAt: 0,
         emitCarry: 0,
       };
       tracks.set(key, track);
@@ -310,21 +360,25 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
     latestTrackByUser.set(batch.u, track);
 
     if (instant) {
+      const coldBs = new Array<number>(decodedWs.length).fill(COLD_BIRTH);
       if (track.ws.length > 0 && batch.q < track.minSeq) {
         track.pts = decodedPts.concat(track.pts);
         track.ws = decodedWs.concat(track.ws);
+        track.bs = coldBs.concat(track.bs);
       } else {
         for (let i = 0; i < decodedPts.length; i++) {
           track.pts.push(decodedPts[i]);
         }
         for (let i = 0; i < decodedWs.length; i++) {
           track.ws.push(decodedWs[i]);
+          track.bs.push(COLD_BIRTH);
         }
       }
       if (track.ws.length > MAX_POINTS_PER_USER) {
         const drop = track.ws.length - MAX_POINTS_PER_USER;
         track.pts.splice(0, drop * 3);
         track.ws.splice(0, drop);
+        track.bs.splice(0, drop);
       }
       dirtyColor[track.c] = true;
     } else {
@@ -377,8 +431,11 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastTickMs) / 1000));
     lastTickMs = nowMs;
 
+    const nowSec = nowMs / 1000;
+
     const activeUsers = new Set<string>();
     let releasedPoints = 0;
+    let liveDrawers = 0;
 
     // 1. Advance playback queues for real user tracks (brisk & liquid responsive)
     for (const track of tracks.values()) {
@@ -386,12 +443,18 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
         track.lastActiveAt > 0 && nowMs - track.lastActiveAt <= ACTIVE_WINDOW_MS;
       if (isRecent) activeUsers.add(track.u);
 
+      if (track.lastEmitAt > 0 && nowMs - track.lastEmitAt <= LIVE_WINDOW_MS) liveDrawers += 1;
+
       const queuedPts = track.queueWs.length;
       if (queuedPts <= 0) continue;
 
-      let rate = SAMPLE_HZ * 1.15;
-      if (queuedPts > 10) {
-        rate = SAMPLE_HZ * Math.min(6, 1.15 + (queuedPts - 10) / 12);
+      // Adaptive pacing: glide smoothly without starving between batches, match 24 Hz live
+      // finger drawing cleanly, and catch up briskly if > 10 points are buffered
+      let rate = SAMPLE_HZ * 1.45;
+      if (queuedPts <= 4) {
+        rate = SAMPLE_HZ * 0.95;
+      } else if (queuedPts > 10) {
+        rate = SAMPLE_HZ * Math.min(6, 1.5 + (queuedPts - 10) / 6);
       }
 
       let countToRelease = 0;
@@ -412,14 +475,20 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
         }
         for (let i = 0; i < wChunk.length; i++) {
           track.ws.push(wChunk[i]);
+          track.bs.push(nowSec);
         }
         if (track.ws.length > MAX_POINTS_PER_USER) {
           const drop = track.ws.length - MAX_POINTS_PER_USER;
           track.pts.splice(0, drop * 3);
           track.ws.splice(0, drop);
+          track.bs.splice(0, drop);
         }
         dirtyColor[track.c] = true;
+        track.lastEmitAt = nowMs;
         releasedPoints += countToRelease;
+      } else if (track.queueWs.length > 0 && track.pts.length >= 3) {
+        // Sub-point 60/120 FPS tip interpolation keeps the live head gliding smoothly every frame
+        dirtyColor[track.c] = true;
       }
     }
 
@@ -434,6 +503,8 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
     }
 
     const botStepDt = 1 / SAMPLE_HZ;
+    if (botsActive) liveDrawers += bots.length;
+    const smoothBotTips = botsActive && bots.length <= 15;
 
     for (let i = 0; i < bots.length; i++) {
       const bot = bots[i];
@@ -442,11 +513,13 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
         const steps = Math.min(4, Math.floor(bot.emitCarry));
         bot.emitCarry -= steps;
         for (let s = 0; s < steps; s++) {
+          const committed = bot.nextPt;
+          bot.pts.push(committed.x, committed.y, committed.z);
+          bot.ws.push(committed.w);
+          bot.bs.push(nowSec - (steps - 1 - s) * botStepDt);
           bot.simT += botStepDt;
           const { xIn, yIn } = sampleBotSteering(bot, bot.simT);
-          const pt = bot.brush.step(xIn, yIn, botStepDt);
-          bot.pts.push(pt.x, pt.y, pt.z);
-          bot.ws.push(pt.w);
+          bot.nextPt = bot.brush.step(xIn, yIn, botStepDt);
         }
         if (steps > 0) {
           const cap = bots.length > 15 ? 240 : MAX_POINTS_PER_USER;
@@ -454,14 +527,19 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
             const drop = bot.ws.length - cap;
             bot.pts.splice(0, drop * 3);
             bot.ws.splice(0, drop);
+            bot.bs.splice(0, drop);
           }
           dirtyColor[bot.c] = true;
           releasedPoints += steps;
+        } else if (smoothBotTips && bot.ws.length >= 2) {
+          // 60/120 FPS sub-point tip interpolation eliminates 15 FPS comet stepping
+          dirtyColor[bot.c] = true;
         }
       } else if (bot.ws.length > 0) {
         const drop = Math.min(bot.ws.length, 3);
         bot.pts.splice(0, drop * 3);
         bot.ws.splice(0, drop);
+        bot.bs.splice(0, drop);
         dirtyColor[bot.c] = true;
       }
     }
@@ -484,19 +562,63 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
 
       const colorRibbons: number[][] = [];
       const colorWidths: number[][] = [];
+      const colorBirths: number[][] = [];
 
       for (const track of tracks.values()) {
         if (track.c !== c || track.ws.length < 2) continue;
-        const segments = prepareTrackSegments(track.pts, track.ws);
+        const segments = prepareTrackSegments(track.pts, track.ws, track.bs);
+
+        // Append a smooth 60/120 FPS sub-point tip interpolated toward the next queued point
+        if (
+          segments.length > 0 &&
+          track.queueWs.length > 0 &&
+          track.queueWs[0] > 0.001 &&
+          track.emitCarry > 0.04
+        ) {
+          const lastSeg = segments[segments.length - 1];
+          const n3 = lastSeg.pts.length;
+          const lx = lastSeg.pts[n3 - 3];
+          const ly = lastSeg.pts[n3 - 2];
+          const lz = lastSeg.pts[n3 - 1];
+          const nx = track.queuePts[0];
+          const ny = track.queuePts[1];
+          const nz = track.queuePts[2];
+          const d2 = (nx - lx) * (nx - lx) + (ny - ly) * (ny - ly) + (nz - lz) * (nz - lz);
+          if (d2 > 1e-6 && d2 <= MAX_STEP_SQ) {
+            const frac = Math.min(0.98, track.emitCarry);
+            let ix = lx + (nx - lx) * frac;
+            let iy = ly + (ny - ly) * frac;
+            let iz = lz + (nz - lz) * frac;
+            // Hold interpolated tip onto the spherical shell
+            const rL = Math.hypot(lx, ly, lz);
+            const rN = Math.hypot(nx, ny, nz);
+            const rI = Math.hypot(ix, iy, iz);
+            if (rI > 0.05) {
+              const scale = (rL + (rN - rL) * frac) / rI;
+              ix *= scale;
+              iy *= scale;
+              iz *= scale;
+            }
+            const lw = lastSeg.ws[lastSeg.ws.length - 1];
+            const nw = Math.max(0.1, Math.min(1, track.queueWs[0]));
+            lastSeg.pts.push(ix, iy, iz);
+            lastSeg.ws.push(lw + (nw - lw) * frac);
+            lastSeg.bs.push(nowSec);
+          }
+        }
+
         for (let s = 0; s < segments.length; s++) {
           const seg = segments[s];
           colorRibbons.push(seg.pts);
           colorWidths.push(seg.ws);
+          colorBirths.push(seg.bs);
           if (symmetry === 3) {
             colorRibbons.push(rotateY(seg.pts, COS120, SIN120));
             colorWidths.push(seg.ws);
+            colorBirths.push(seg.bs);
             colorRibbons.push(rotateY(seg.pts, COS240, SIN240));
             colorWidths.push(seg.ws);
+            colorBirths.push(seg.bs);
           }
         }
       }
@@ -506,25 +628,58 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
         if (bot.c !== c || bot.ws.length < 2) continue;
         const copyPts = bot.pts.slice();
         const copyWs = bot.ws.slice();
+        const copyBs = bot.bs.slice();
+
+        // Append smooth 60/120 FPS sub-point tip for demo bots so idle sculpture never steps at 15 FPS
+        if (smoothBotTips && bot.emitCarry > 0.04) {
+          const n3 = copyPts.length;
+          const lx = copyPts[n3 - 3];
+          const ly = copyPts[n3 - 2];
+          const lz = copyPts[n3 - 1];
+          const frac = Math.min(0.98, bot.emitCarry);
+          let ix = lx + (bot.nextPt.x - lx) * frac;
+          let iy = ly + (bot.nextPt.y - ly) * frac;
+          let iz = lz + (bot.nextPt.z - lz) * frac;
+          const rL = Math.hypot(lx, ly, lz);
+          const rN = Math.hypot(bot.nextPt.x, bot.nextPt.y, bot.nextPt.z);
+          const rI = Math.hypot(ix, iy, iz);
+          if (rI > 0.05) {
+            const scale = (rL + (rN - rL) * frac) / rI;
+            ix *= scale;
+            iy *= scale;
+            iz *= scale;
+          }
+          const lw = copyWs[copyWs.length - 1];
+          copyPts.push(ix, iy, iz);
+          copyWs.push(lw + (bot.nextPt.w - lw) * frac);
+          copyBs.push(nowSec);
+        }
+
         colorRibbons.push(copyPts);
         colorWidths.push(copyWs);
+        colorBirths.push(copyBs);
         if (symmetry === 3) {
           colorRibbons.push(rotateY(copyPts, COS120, SIN120));
           colorWidths.push(copyWs);
+          colorBirths.push(copyBs);
           colorRibbons.push(rotateY(copyPts, COS240, SIN240));
           colorWidths.push(copyWs);
+          colorBirths.push(copyBs);
         }
       }
 
       cachedRibbons[c] = colorRibbons;
       cachedWidths[c] = colorWidths;
+      cachedBirths[c] = colorBirths;
     }
 
     return {
       ribbons: cachedRibbons,
       widths: cachedWidths,
+      births: cachedBirths,
       changed,
       count: activeCount,
+      live: liveDrawers * symmetry,
       energy: Math.max(0, Math.min(1, energy)),
       pulsePos,
       pulseN,
