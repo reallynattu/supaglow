@@ -133,6 +133,7 @@ export default function DrawPage() {
     prevNy: 0,
     speed: 0,
     needsBreak: true,
+    localNeedsBreak: true,
     turntableAngle: 0,
     lastEmitX: 0,
     lastEmitY: 0,
@@ -153,6 +154,7 @@ export default function DrawPage() {
     controlModeRef.current = controlMode;
     if (controlMode === "draw") {
       fingerRef.current.needsBreak = true;
+      fingerRef.current.localNeedsBreak = true;
     }
   }, [controlMode]);
 
@@ -282,12 +284,34 @@ export default function DrawPage() {
     let sampleAccum = 0;
     const sampleInterval = 1 / SAMPLE_HZ;
 
+    function pushLocalPreviewPoint(
+      x: number,
+      y: number,
+      z: number,
+      w: number,
+      c: number,
+      breakBefore: boolean,
+    ) {
+      localTrailRef.current.push({
+        x,
+        y,
+        z,
+        w: breakBefore ? 0.45 : w,
+        c,
+        breakBefore,
+      });
+      if (localTrailRef.current.length > 420) {
+        localTrailRef.current.shift();
+      }
+    }
+
     function pushWirePoint(
       x: number,
       y: number,
       z: number,
       w: number,
       breakBefore: boolean,
+      addLocal = true,
     ) {
       const c = identityRef.current.c;
       // If user just changed color, flush previous color batch before switching pendingColorRef
@@ -307,16 +331,8 @@ export default function DrawPage() {
         pendingWireRef.current.splice(0, pendingWireRef.current.length - 400);
       }
 
-      localTrailRef.current.push({
-        x: qx / Q,
-        y: qy / Q,
-        z: qz / Q,
-        w: breakBefore ? 0.45 : qw / Q,
-        c,
-        breakBefore,
-      });
-      if (localTrailRef.current.length > 260) {
-        localTrailRef.current.shift();
+      if (addLocal) {
+        pushLocalPreviewPoint(qx / Q, qy / Q, qz / Q, qw / Q, c, breakBefore);
       }
     }
 
@@ -364,16 +380,29 @@ export default function DrawPage() {
       ctx.ellipse(cx, cy, radius * 0.32, radius, 0, 0, Math.PI * 2);
       ctx.stroke();
 
-      // View rotation matches the slow turntable so finger drawings stay anchored visually under your thumb
-      const viewAngle = -f.turntableAngle;
-      const cosV = Math.cos(viewAngle);
-      const sinV = Math.sin(viewAngle);
+      // Inverse of turntable rotation (+turntableAngle): keeps strokes locked directly under your finger
+      const cosA = Math.cos(f.turntableAngle);
+      const sinA = Math.sin(f.turntableAngle);
 
-      // Render multi-color 3D-projected trails with calligraphic width
+      // Render multi-color 3D-projected trails with smooth quadratic splines and calligraphic width
       const trail = localTrailRef.current;
       if (trail.length >= 2) {
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
+
+        // Project every trail point into the orb's 2D view space
+        const projX = new Float32Array(trail.length);
+        const projY = new Float32Array(trail.length);
+        const projZ = new Float32Array(trail.length);
+        for (let i = 0; i < trail.length; i++) {
+          const pt = trail[i];
+          const vx3 = pt.x * cosA - pt.z * sinA;
+          const vz3 = pt.x * sinA + pt.z * cosA;
+          const scale = 1 / (1.88 - vz3 * 0.48);
+          projX[i] = cx + vx3 * radius * 1.48 * scale;
+          projY[i] = cy - pt.y * radius * 1.48 * scale;
+          projZ[i] = vz3;
+        }
 
         for (let i = 1; i < trail.length; i++) {
           const prev = trail[i - 1];
@@ -381,37 +410,30 @@ export default function DrawPage() {
           if (curr.breakBefore || prev.c !== curr.c) continue;
 
           const t = i / (trail.length - 1);
+          const depthAlpha = clamp(0.32 + (projZ[i] + 1) * 0.4, 0.16, 1);
 
-          // Rotate into current turntable front view
-          const px = prev.x * cosV - prev.z * sinV;
-          const pz = prev.x * sinV + prev.z * cosV;
-          const qx = curr.x * cosV - curr.z * sinV;
-          const qz = curr.x * sinV + curr.z * cosV;
+          // Midpoint quadratic Bezier between adjacent segments eliminates polygon kinks
+          const hasPrev = i >= 2 && !prev.breakBefore && trail[i - 2].c === curr.c;
+          const hasNext = i + 1 < trail.length && !trail[i + 1].breakBefore && trail[i + 1].c === curr.c;
+          const startX = hasPrev ? (projX[i - 2] + projX[i - 1]) * 0.5 : projX[i - 1];
+          const startY = hasPrev ? (projY[i - 2] + projY[i - 1]) * 0.5 : projY[i - 1];
+          const endX = hasNext ? (projX[i - 1] + projX[i]) * 0.5 : projX[i];
+          const endY = hasNext ? (projY[i - 1] + projY[i]) * 0.5 : projY[i];
 
-          const pScale = 1 / (1.88 - pz * 0.48);
-          const cScale = 1 / (1.88 - qz * 0.48);
-          const x0 = cx + px * radius * 1.48 * pScale;
-          const y0 = cy - prev.y * radius * 1.48 * pScale;
-          const x1 = cx + qx * radius * 1.48 * cScale;
-          const y1 = cy - curr.y * radius * 1.48 * cScale;
-
-          const depthAlpha = clamp(0.35 + (qz + 1) * 0.38, 0.18, 1);
           ctx.strokeStyle = PALETTE[curr.c];
           ctx.globalAlpha = (0.08 + 0.92 * t * t) * depthAlpha;
-          ctx.lineWidth = (1.1 + curr.w * 4.4) * (0.45 + 0.55 * t);
+          ctx.lineWidth = (1.3 + curr.w * 4.6) * (0.45 + 0.55 * t);
           ctx.beginPath();
-          ctx.moveTo(x0, y0);
-          ctx.lineTo(x1, y1);
+          ctx.moveTo(startX, startY);
+          ctx.quadraticCurveTo(projX[i - 1], projY[i - 1], endX, endY);
           ctx.stroke();
         }
 
         // Bright incandescent comet head at latest point
-        const head = trail[trail.length - 1];
-        const hx3 = head.x * cosV - head.z * sinV;
-        const hz3 = head.x * sinV + head.z * cosV;
-        const hScale = 1 / (1.88 - hz3 * 0.48);
-        const hx = cx + hx3 * radius * 1.48 * hScale;
-        const hy = cy - head.y * radius * 1.48 * hScale;
+        const lastIdx = trail.length - 1;
+        const head = trail[lastIdx];
+        const hx = projX[lastIdx];
+        const hy = projY[lastIdx];
         const headColor = PALETTE[head.c];
 
         ctx.globalAlpha = 0.38;
@@ -542,6 +564,27 @@ export default function DrawPage() {
         f.speed += (instSpeed - f.speed) * (1 - Math.exp(-dt * 12));
         f.prevNx = f.smoothNx;
         f.prevNy = f.smoothNy;
+
+        // Capture silky 60 Hz preview points directly under your fingertip
+        const rShell = brush.getRadius(f.speed * 0.08);
+        const lx = f.smoothNx * rShell;
+        const ly = f.smoothNy * rShell;
+        const lz = Math.sqrt(Math.max(0.02, rShell * rShell - lx * lx - ly * ly));
+        const cosA = Math.cos(f.turntableAngle);
+        const sinA = Math.sin(f.turntableAngle);
+        const wx = lx * cosA + lz * sinA;
+        const wy = ly;
+        const wz = -lx * sinA + lz * cosA;
+        const w = clamp(0.26 + 0.74 * f.speed, 0.24, 1);
+
+        const lastLocal = localTrailRef.current[localTrailRef.current.length - 1];
+        const distLocal = lastLocal
+          ? Math.hypot(wx - lastLocal.x, wy - lastLocal.y, wz - lastLocal.z)
+          : 1;
+        if (f.localNeedsBreak || distLocal > 0.01) {
+          pushLocalPreviewPoint(wx, wy, wz, w, identityRef.current.c, f.localNeedsBreak);
+          f.localNeedsBreak = false;
+        }
       }
 
       liveVectorRef.current.x +=
@@ -571,10 +614,10 @@ export default function DrawPage() {
             ? Math.hypot(wx - f.lastEmitX, wy - f.lastEmitY, wz - f.lastEmitZ)
             : 1;
 
-          // Emit when starting a new stroke or when finger moved enough to carve a curve
+          // Emit to wire at 15 Hz whenever finger moved enough to carve a curve
           if (f.needsBreak || moved3D > 0.012) {
             const w = clamp(0.26 + 0.74 * f.speed, 0.24, 1);
-            pushWirePoint(wx, wy, wz, w, f.needsBreak);
+            pushWirePoint(wx, wy, wz, w, f.needsBreak, false);
             f.needsBreak = false;
             f.lastEmitX = wx;
             f.lastEmitY = wy;
@@ -589,7 +632,7 @@ export default function DrawPage() {
             sensorInputRef.current.y,
             sampleInterval,
           );
-          pushWirePoint(pt.x, pt.y, pt.z, pt.w, false);
+          pushWirePoint(pt.x, pt.y, pt.z, pt.w, false, true);
         }
         // In Draw mode when finger is lifted: stay cleanly paused so strokes stay crisp!
       }
@@ -689,6 +732,7 @@ export default function DrawPage() {
     identityRef.current = updated;
     pendingColorRef.current = nextColor;
     fingerRef.current.needsBreak = true;
+    fingerRef.current.localNeedsBreak = true;
     setIdentity(updated);
     try {
       window.localStorage.setItem(STORAGE_COLOR, String(nextColor));
@@ -756,10 +800,15 @@ export default function DrawPage() {
 
   function handleOrbPointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (!started) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic events or certain mobile webviews may reject pointer capture
+    }
     const f = fingerRef.current;
     f.down = true;
     f.needsBreak = true;
+    f.localNeedsBreak = true;
     urgentFlushRef.current = true;
     if (!hasTouchedOrb) setHasTouchedOrb(true);
     updateFingerFromPointer(e.clientX, e.clientY, true);
@@ -775,6 +824,7 @@ export default function DrawPage() {
     const f = fingerRef.current;
     f.down = false;
     f.needsBreak = true;
+    f.localNeedsBreak = true;
     // Flush finished finger stroke immediately so it lands cleanly on the big screen
     flushNowIfPending();
   }
