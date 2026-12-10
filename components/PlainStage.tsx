@@ -314,7 +314,9 @@ export function PlainStage({
 }: StageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const onFrameRef = useRef(onFrame);
-  onFrameRef.current = onFrame;
+  useEffect(() => {
+    onFrameRef.current = onFrame;
+  }, [onFrame]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

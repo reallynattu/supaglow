@@ -31,17 +31,25 @@ export function CablesStage({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const onFrameRef = useRef(onFrame);
   const onRendererChangeRef = useRef(onRendererChange);
-  onFrameRef.current = onFrame;
-  onRendererChangeRef.current = onRendererChange;
+
+  useEffect(() => {
+    onFrameRef.current = onFrame;
+    onRendererChangeRef.current = onRendererChange;
+  }, [onFrame, onRendererChange]);
 
   // Step 1: check for /patch/js/patch.js (or honor ?renderer=plain override)
   useEffect(() => {
     let cancelled = false;
     const params = new URLSearchParams(window.location.search);
     if (params.get("renderer") === "plain") {
-      setMode("plain");
-      onRendererChangeRef.current?.("plain");
-      return;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setMode("plain");
+        onRendererChangeRef.current?.("plain");
+      });
+      return () => {
+        cancelled = true;
+      };
     }
 
     loadCablesScript("/patch/")
@@ -97,8 +105,12 @@ export function CablesStage({
         },
       });
     } catch {
-      setMode("plain");
-      onRendererChangeRef.current?.("plain");
+      queueMicrotask(() => {
+        if (!disposed) {
+          setMode("plain");
+          onRendererChangeRef.current?.("plain");
+        }
+      });
       return;
     }
 
