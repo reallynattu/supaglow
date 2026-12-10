@@ -57,14 +57,14 @@ const RIBBON_VERT = /* glsl */ `
 
     gl_Position = projectionMatrix * mv;
 
-    float tailFade = pow(u, 1.55);
-    float headBoost = pow(u, 20.0);
+    float tailFade = pow(u, 1.95);
+    float headBoost = pow(u, 22.0);
     float dist = length(mv.xyz);
-    float depthFade = exp(-0.22 * max(0.0, dist - 2.1));
+    float depthFade = exp(-0.26 * max(0.0, dist - 2.0));
 
     vSide = side;
     vU = u;
-    vGlow = (0.14 + 0.92 * tailFade + 3.2 * headBoost) * depthFade;
+    vGlow = (0.06 + 0.92 * tailFade + 2.8 * headBoost) * depthFade;
   }
 `;
 
@@ -487,10 +487,12 @@ export function PlainStage({
       }
       firstFrame = false;
 
-      // Auto-gain so 5 ribbons glow richly and 80 ribbons never blow out
-      const gain = 1.15 / Math.sqrt(Math.max(1, totalRibbons / 14));
+      // Auto-gain and sleek width scaling so 5 ribbons glow richly and 60+ keep jewel-like color
+      const gain = 1.12 / Math.pow(Math.max(1, totalRibbons / 12), 0.68);
+      const width = totalRibbons > 45 ? 0.022 : 0.03;
       for (let k = 0; k < layers.length; k++) {
         layers[k].mat.uniforms.uGain.value = gain;
+        layers[k].mat.uniforms.uWidth.value = width;
       }
 
       // Gentle energy-reactive floor reflection

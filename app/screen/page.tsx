@@ -186,7 +186,7 @@ export default function ScreenPage() {
         <div className="pointer-events-none fixed inset-0 z-20">
           {/* Invite state: centered large QR (~45vh) + "Scan. Tilt. Glow." (~7vh) */}
           {qrMode === "invite" && qrDataUrl && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-[3.5vh] px-[5vw]">
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-[3.5vh] bg-[radial-gradient(circle,rgba(3,4,7,0.68)_0%,rgba(3,4,7,0.22)_42%,transparent_72%)] px-[5vw]">
               <p
                 className="font-medium tracking-[0.04em] text-white/95 drop-shadow-[0_4px_28px_rgba(0,0,0,0.85)]"
                 style={{ fontSize: "7vh", lineHeight: 1.05 }}

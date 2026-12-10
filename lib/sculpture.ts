@@ -44,6 +44,7 @@ type BotRibbon = {
   brush: Brush;
   pts: number[];
   emitCarry: number;
+  simT: number;
   f1: number;
   f2: number;
   f3: number;
@@ -72,6 +73,18 @@ function rotateY(src: number[], cosA: number, sinA: number): number[] {
   return out;
 }
 
+function sampleBotSteering(bot: BotRibbon, t: number): { xIn: number; yIn: number } {
+  // Keep angular motion smooth and forward-flowing so bots weave graceful curves without cusps
+  const xIn =
+    0.32 +
+    0.38 * Math.sin(t * bot.f1 + bot.p1) +
+    0.22 * Math.cos(t * bot.f2 + bot.p2);
+  const yIn =
+    0.58 * Math.sin(t * bot.f2 * 0.72 + bot.p3) +
+    0.26 * Math.sin(t * bot.f3 + bot.p1);
+  return { xIn, yIn };
+}
+
 function createBot(index: number, prewarmSteps: number): BotRibbon {
   const u = `~bot${index}`;
   const h = hashUserId(u);
@@ -84,25 +97,27 @@ function createBot(index: number, prewarmSteps: number): BotRibbon {
     brush,
     pts: [],
     emitCarry: 0,
-    f1: 0.14 + ((h & 0xff) / 255) * 0.18,
-    f2: 0.21 + (((h >>> 8) & 0xff) / 255) * 0.22,
-    f3: 0.09 + (((h >>> 16) & 0xff) / 255) * 0.14,
+    simT: 0,
+    f1: 0.14 + ((h & 0xff) / 255) * 0.14,
+    f2: 0.19 + (((h >>> 8) & 0xff) / 255) * 0.16,
+    f3: 0.08 + (((h >>> 16) & 0xff) / 255) * 0.11,
     p1: ((h & 0xfff) / 0xfff) * Math.PI * 2,
     p2: (((h >>> 12) & 0xfff) / 0xfff) * Math.PI * 2,
     p3: (((h >>> 20) & 0xfff) / 0xfff) * Math.PI * 2,
   };
 
-  // Prewarm so the sculpture is rich and moving on frame 0
+  // Settle initial latitude smoothly before recording so frame 0 has zero startup kink
   const dt = 1 / SAMPLE_HZ;
-  let simT = 0;
+  for (let i = 0; i < 45; i++) {
+    bot.simT += dt;
+    const { xIn, yIn } = sampleBotSteering(bot, bot.simT);
+    bot.brush.step(xIn, yIn, dt);
+  }
+
+  // Prewarm visible trail so the sculpture is rich and moving on frame 0
   for (let i = 0; i < prewarmSteps; i++) {
-    simT += dt;
-    const xIn =
-      0.55 * Math.sin(simT * bot.f1 + bot.p1) +
-      0.35 * Math.cos(simT * bot.f2 + bot.p2);
-    const yIn =
-      0.6 * Math.sin(simT * bot.f2 * 0.85 + bot.p3) +
-      0.28 * Math.sin(simT * bot.f3 + bot.p1);
+    bot.simT += dt;
+    const { xIn, yIn } = sampleBotSteering(bot, bot.simT);
     const pt = bot.brush.step(xIn, yIn, dt);
     bot.pts.push(pt.x, pt.y, pt.z);
   }
@@ -119,7 +134,6 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
     opts?.demoCount !== undefined ? opts.demoCount : null;
 
   const bots: BotRibbon[] = [];
-  let botTime = 0;
   let lastTickMs = 0;
   let energy = 0.25;
   let pulsePos: [number, number, number] = [0, 0, 0];
@@ -311,7 +325,6 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
       syncBotPool(5);
     }
 
-    botTime += dt;
     const botStepDt = 1 / SAMPLE_HZ;
 
     for (let i = 0; i < bots.length; i++) {
@@ -321,13 +334,8 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
         const steps = Math.min(4, Math.floor(bot.emitCarry));
         bot.emitCarry -= steps;
         for (let s = 0; s < steps; s++) {
-          const tSim = botTime + s * botStepDt;
-          const xIn =
-            0.55 * Math.sin(tSim * bot.f1 + bot.p1) +
-            0.35 * Math.cos(tSim * bot.f2 + bot.p2);
-          const yIn =
-            0.6 * Math.sin(tSim * bot.f2 * 0.85 + bot.p3) +
-            0.28 * Math.sin(tSim * bot.f3 + bot.p1);
+          bot.simT += botStepDt;
+          const { xIn, yIn } = sampleBotSteering(bot, bot.simT);
           const pt = bot.brush.step(xIn, yIn, botStepDt);
           bot.pts.push(pt.x, pt.y, pt.z);
         }
