@@ -9,8 +9,9 @@ import {
 
 export type Frame = {
   ribbons: number[][][]; // [colour 0..7][ribbon][x,y,z, x,y,z, ...] world units, symmetry copies included
+  widths: number[][][]; // [colour 0..7][ribbon][w0,w1, ...] calligraphic width 0.2..1.0 parallel to ribbons
   changed: boolean[]; // per colour: did its data change since the last tick
-  count: number; // real users seen in last 6 s
+  count: number; // real unique users seen in last 6 s
   energy: number; // 0..1 smoothed recent activity
   pulsePos: [number, number, number];
   pulseN: number;
@@ -26,11 +27,14 @@ export type Sculpture = {
   tick(nowMs: number): Frame;
 };
 
-type UserRibbon = {
+type RibbonTrack = {
+  key: string; // `${u}:${c}` so one user can paint multiple colors without recoloring past strokes
   u: string;
   c: number;
   pts: number[]; // flat [x,y,z, ...] world units
-  queue: number[]; // flat [x,y,z, ...] awaiting playback
+  ws: number[]; // parallel width per point (<= 0 marks a pen-up break before this point)
+  queuePts: number[]; // flat [x,y,z, ...] awaiting playback
+  queueWs: number[]; // parallel widths awaiting playback
   seenSeq: Set<number>;
   minSeq: number;
   maxSeq: number;
@@ -43,6 +47,7 @@ type BotRibbon = {
   c: number;
   brush: Brush;
   pts: number[];
+  ws: number[];
   emitCarry: number;
   simT: number;
   f1: number;
@@ -59,6 +64,7 @@ const COS120 = -0.5;
 const SIN120 = Math.sqrt(3) / 2;
 const COS240 = -0.5;
 const SIN240 = -Math.sqrt(3) / 2;
+const MAX_STEP_SQ = 0.34 * 0.34;
 
 function rotateY(src: number[], cosA: number, sinA: number): number[] {
   const out = new Array<number>(src.length);
@@ -73,62 +79,98 @@ function rotateY(src: number[], cosA: number, sinA: number): number[] {
   return out;
 }
 
-const MAX_STEP_SQ = 0.35 * 0.35;
+type PreparedSegment = {
+  pts: number[];
+  ws: number[];
+};
 
 /**
- * Split a user's point stream wherever a reload or dropped batch caused a large spatial jump,
- * and apply a single lightweight interior smoothing pass so fast phone flicks read as silky curves.
+ * Split a track into clean continuous ribbon segments on:
+ * - explicit pen-up breaks (ws[idx] === 0 sentinel from finger draw)
+ * - large spatial jumps (> 0.34 world units across reloads / dropped batches)
+ * Then apply a single gentle interior smoothing pass so fast hand flicks read as silky calligraphy.
  */
-function prepareUserSegments(pts: number[]): number[][] {
-  const segments: number[][] = [];
-  let start = 0;
+function prepareTrackSegments(pts: number[], ws: number[]): PreparedSegment[] {
+  const nPts = Math.min(Math.floor(pts.length / 3), ws.length);
+  if (nPts < 2) return [];
 
-  for (let i = 3; i < pts.length; i += 3) {
-    const dx = pts[i] - pts[i - 3];
-    const dy = pts[i + 1] - pts[i - 2];
-    const dz = pts[i + 2] - pts[i - 1];
-    if (dx * dx + dy * dy + dz * dz > MAX_STEP_SQ) {
-      if (i - start >= 6) {
-        segments.push(smoothSegment(pts, start, i));
+  const segments: PreparedSegment[] = [];
+  let startIdx = 0;
+
+  for (let i = 1; i < nPts; i++) {
+    const isBreak = ws[i] <= 0.001;
+    let isJump = false;
+    if (!isBreak) {
+      const i3 = i * 3;
+      const dx = pts[i3] - pts[i3 - 3];
+      const dy = pts[i3 + 1] - pts[i3 - 2];
+      const dz = pts[i3 + 2] - pts[i3 - 1];
+      isJump = dx * dx + dy * dy + dz * dz > MAX_STEP_SQ;
+    }
+
+    if (isBreak || isJump) {
+      if (i - startIdx >= 2) {
+        segments.push(smoothSegment(pts, ws, startIdx, i));
       }
-      start = i;
+      startIdx = i;
     }
   }
-  if (pts.length - start >= 6) {
-    segments.push(smoothSegment(pts, start, pts.length));
+
+  if (nPts - startIdx >= 2) {
+    segments.push(smoothSegment(pts, ws, startIdx, nPts));
   }
+
   return segments;
 }
 
-function smoothSegment(src: number[], start: number, end: number): number[] {
-  const len = end - start;
-  const out = new Array<number>(len);
-  // Preserve tail and live head endpoints exactly
-  out[0] = src[start];
-  out[1] = src[start + 1];
-  out[2] = src[start + 2];
-  out[len - 3] = src[end - 3];
-  out[len - 2] = src[end - 2];
-  out[len - 1] = src[end - 1];
+function smoothSegment(
+  srcPts: number[],
+  srcWs: number[],
+  startIdx: number,
+  endIdx: number,
+): PreparedSegment {
+  const count = endIdx - startIdx;
+  const outPts = new Array<number>(count * 3);
+  const outWs = new Array<number>(count);
 
-  for (let j = 3; j < len - 3; j += 3) {
-    const k = start + j;
-    out[j] = 0.22 * src[k - 3] + 0.56 * src[k] + 0.22 * src[k + 3];
-    out[j + 1] = 0.22 * src[k - 2] + 0.56 * src[k + 1] + 0.22 * src[k + 4];
-    out[j + 2] = 0.22 * src[k - 1] + 0.56 * src[k + 2] + 0.22 * src[k + 5];
+  const s3 = startIdx * 3;
+  const e3 = (endIdx - 1) * 3;
+
+  // Preserve tail and live head endpoints exactly
+  outPts[0] = srcPts[s3];
+  outPts[1] = srcPts[s3 + 1];
+  outPts[2] = srcPts[s3 + 2];
+  outPts[(count - 1) * 3] = srcPts[e3];
+  outPts[(count - 1) * 3 + 1] = srcPts[e3 + 1];
+  outPts[(count - 1) * 3 + 2] = srcPts[e3 + 2];
+
+  // Start point may have w === 0 break sentinel: normalize it to match its neighbor
+  const w0 = srcWs[startIdx] > 0.001 ? srcWs[startIdx] : (srcWs[startIdx + 1] || 0.45);
+  outWs[0] = Math.max(0.2, Math.min(1, w0));
+  outWs[count - 1] = Math.max(0.2, Math.min(1, srcWs[endIdx - 1] || 0.5));
+
+  for (let i = 1; i < count - 1; i++) {
+    const k = (startIdx + i) * 3;
+    const j = i * 3;
+    outPts[j] = 0.2 * srcPts[k - 3] + 0.6 * srcPts[k] + 0.2 * srcPts[k + 3];
+    outPts[j + 1] = 0.2 * srcPts[k - 2] + 0.6 * srcPts[k + 1] + 0.2 * srcPts[k + 4];
+    outPts[j + 2] = 0.2 * srcPts[k - 1] + 0.6 * srcPts[k + 2] + 0.2 * srcPts[k + 5];
+
+    const wi = srcWs[startIdx + i];
+    outWs[i] = Math.max(0.2, Math.min(1, wi > 0.001 ? wi : 0.45));
   }
-  return out;
+
+  return { pts: outPts, ws: outWs };
 }
 
 function sampleBotSteering(bot: BotRibbon, t: number): { xIn: number; yIn: number } {
-  // Keep angular motion smooth and forward-flowing so bots weave graceful curves without cusps
   const xIn =
-    0.32 +
-    0.38 * Math.sin(t * bot.f1 + bot.p1) +
-    0.22 * Math.cos(t * bot.f2 + bot.p2);
+    0.26 +
+    0.42 * Math.sin(t * bot.f1 + bot.p1) +
+    0.24 * Math.cos(t * bot.f2 + bot.p2);
   const yIn =
-    0.58 * Math.sin(t * bot.f2 * 0.72 + bot.p3) +
-    0.26 * Math.sin(t * bot.f3 + bot.p1);
+    0.62 * Math.sin(t * bot.f2 * 0.72 + bot.p3) +
+    0.28 * Math.sin(t * bot.f3 + bot.p1);
   return { xIn, yIn };
 }
 
@@ -143,6 +185,7 @@ function createBot(index: number, prewarmSteps: number): BotRibbon {
     c,
     brush,
     pts: [],
+    ws: [],
     emitCarry: 0,
     simT: 0,
     f1: 0.14 + ((h & 0xff) / 255) * 0.14,
@@ -153,7 +196,7 @@ function createBot(index: number, prewarmSteps: number): BotRibbon {
     p3: (((h >>> 20) & 0xfff) / 0xfff) * Math.PI * 2,
   };
 
-  // Settle initial latitude smoothly before recording so frame 0 has zero startup kink
+  // Settle initial momentum smoothly before recording so frame 0 has zero startup kink
   const dt = 1 / SAMPLE_HZ;
   for (let i = 0; i < 45; i++) {
     bot.simT += dt;
@@ -161,21 +204,24 @@ function createBot(index: number, prewarmSteps: number): BotRibbon {
     bot.brush.step(xIn, yIn, dt);
   }
 
-  // Prewarm visible trail so the sculpture is rich and moving on frame 0
   for (let i = 0; i < prewarmSteps; i++) {
     bot.simT += dt;
     const { xIn, yIn } = sampleBotSteering(bot, bot.simT);
     const pt = bot.brush.step(xIn, yIn, dt);
     bot.pts.push(pt.x, pt.y, pt.z);
+    bot.ws.push(pt.w);
   }
-  if (bot.pts.length > MAX_POINTS_PER_USER * 3) {
-    bot.pts.splice(0, bot.pts.length - MAX_POINTS_PER_USER * 3);
+  if (bot.ws.length > MAX_POINTS_PER_USER) {
+    const drop = bot.ws.length - MAX_POINTS_PER_USER;
+    bot.pts.splice(0, drop * 3);
+    bot.ws.splice(0, drop);
   }
   return bot;
 }
 
 export function createSculpture(opts?: { demoCount?: number | null }): Sculpture {
-  const users = new Map<string, UserRibbon>();
+  const tracks = new Map<string, RibbonTrack>();
+  const latestTrackByUser = new Map<string, RibbonTrack>();
   let symmetry: 1 | 3 = 3;
   let forcedDemoCount: number | null =
     opts?.demoCount !== undefined ? opts.demoCount : null;
@@ -189,6 +235,7 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
 
   const dirtyColor = new Array<boolean>(NUM_COLORS).fill(true);
   const cachedRibbons: number[][][] = Array.from({ length: NUM_COLORS }, () => []);
+  const cachedWidths: number[][][] = Array.from({ length: NUM_COLORS }, () => []);
 
   function syncBotPool(desiredCount: number) {
     const target = Math.max(0, Math.min(120, Math.floor(desiredCount)));
@@ -216,86 +263,96 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
 
     const c = Math.max(0, Math.min(NUM_COLORS - 1, Math.floor(batch.c)));
     const instant = Boolean(ingestOpts?.instant);
+    const key = `${batch.u}:${c}`;
 
-    let user = users.get(batch.u);
-    if (!user) {
-      user = {
+    let track = tracks.get(key);
+    if (!track) {
+      track = {
+        key,
         u: batch.u,
         c,
         pts: [],
-        queue: [],
+        ws: [],
+        queuePts: [],
+        queueWs: [],
         seenSeq: new Set<number>(),
         minSeq: batch.q,
         maxSeq: batch.q,
         lastActiveAt: instant ? 0 : performance.now(),
         emitCarry: 0,
       };
-      users.set(batch.u, user);
+      tracks.set(key, track);
     }
 
-    if (user.seenSeq.has(batch.q)) return;
-    user.seenSeq.add(batch.q);
+    if (track.seenSeq.has(batch.q)) return;
+    track.seenSeq.add(batch.q);
 
-    // Keep seenSeq bounded in very long sessions
-    if (user.seenSeq.size > 4000) {
-      const oldest = user.seenSeq.values().next().value;
-      if (oldest !== undefined) user.seenSeq.delete(oldest);
+    if (track.seenSeq.size > 4000) {
+      const oldest = track.seenSeq.values().next().value;
+      if (oldest !== undefined) track.seenSeq.delete(oldest);
     }
 
-    const colorChanged = user.c !== c;
-    if (colorChanged) {
-      dirtyColor[user.c] = true;
-      user.c = c;
-    }
-
-    const decoded: number[] = [];
+    const decodedPts: number[] = [];
+    const decodedWs: number[] = [];
     for (let i = 0; i + 3 < batch.p.length; i += 4) {
       const x = batch.p[i] / Q;
       const y = batch.p[i + 1] / Q;
       const z = batch.p[i + 2] / Q;
+      const w = batch.p[i + 3] / Q;
       if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-        decoded.push(x, y, z);
+        decodedPts.push(x, y, z);
+        // Preserve w === 0 sentinel for clean pen-up/pen-down segment breaks
+        decodedWs.push(Number.isFinite(w) ? Math.max(0, Math.min(1, w)) : 0.5);
       }
     }
-    if (decoded.length === 0) return;
+    if (decodedWs.length === 0) return;
+
+    latestTrackByUser.set(batch.u, track);
 
     if (instant) {
-      if (user.pts.length > 0 && batch.q < user.minSeq) {
-        // Older history arrived after newer live points: prepend safely
-        user.pts = decoded.concat(user.pts);
+      if (track.ws.length > 0 && batch.q < track.minSeq) {
+        track.pts = decodedPts.concat(track.pts);
+        track.ws = decodedWs.concat(track.ws);
       } else {
-        for (let i = 0; i < decoded.length; i++) {
-          user.pts.push(decoded[i]);
+        for (let i = 0; i < decodedPts.length; i++) {
+          track.pts.push(decodedPts[i]);
+        }
+        for (let i = 0; i < decodedWs.length; i++) {
+          track.ws.push(decodedWs[i]);
         }
       }
-      const maxFloats = MAX_POINTS_PER_USER * 3;
-      if (user.pts.length > maxFloats) {
-        user.pts.splice(0, user.pts.length - maxFloats);
+      if (track.ws.length > MAX_POINTS_PER_USER) {
+        const drop = track.ws.length - MAX_POINTS_PER_USER;
+        track.pts.splice(0, drop * 3);
+        track.ws.splice(0, drop);
       }
-      dirtyColor[user.c] = true;
+      dirtyColor[track.c] = true;
     } else {
-      for (let i = 0; i < decoded.length; i++) {
-        user.queue.push(decoded[i]);
+      for (let i = 0; i < decodedPts.length; i++) {
+        track.queuePts.push(decodedPts[i]);
       }
-      user.lastActiveAt = lastTickMs > 0 ? lastTickMs : performance.now();
+      for (let i = 0; i < decodedWs.length; i++) {
+        track.queueWs.push(decodedWs[i]);
+      }
+      track.lastActiveAt = lastTickMs > 0 ? lastTickMs : performance.now();
     }
 
-    if (batch.q < user.minSeq) user.minSeq = batch.q;
-    if (batch.q > user.maxSeq) user.maxSeq = batch.q;
+    if (batch.q < track.minSeq) track.minSeq = batch.q;
+    if (batch.q > track.maxSeq) track.maxSeq = batch.q;
   }
 
   function ping(u: string) {
-    const user = users.get(u);
-    if (user && user.pts.length >= 3) {
-      const n = user.pts.length;
-      pulsePos = [user.pts[n - 3], user.pts[n - 2], user.pts[n - 1]];
-      pulseColor = user.c;
+    const track = latestTrackByUser.get(u);
+    if (track && track.pts.length >= 3) {
+      const n = track.pts.length;
+      pulsePos = [track.pts[n - 3], track.pts[n - 2], track.pts[n - 1]];
+      pulseColor = track.c;
     } else {
       pulsePos = [0, 0, 0];
       pulseColor = hashUserId(u) % NUM_COLORS;
     }
     pulseN += 1;
-    energy = Math.min(1, energy + 0.18);
+    energy = Math.min(1, energy + 0.22);
   }
 
   function setSymmetry(n: 1 | 3) {
@@ -320,49 +377,53 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastTickMs) / 1000));
     lastTickMs = nowMs;
 
-    let activeCount = 0;
+    const activeUsers = new Set<string>();
     let releasedPoints = 0;
-    const maxFloats = MAX_POINTS_PER_USER * 3;
 
-    // 1. Advance playback queues for real users
-    for (const user of users.values()) {
+    // 1. Advance playback queues for real user tracks (brisk & liquid responsive)
+    for (const track of tracks.values()) {
       const isRecent =
-        user.lastActiveAt > 0 && nowMs - user.lastActiveAt <= ACTIVE_WINDOW_MS;
-      if (isRecent) activeCount += 1;
+        track.lastActiveAt > 0 && nowMs - track.lastActiveAt <= ACTIVE_WINDOW_MS;
+      if (isRecent) activeUsers.add(track.u);
 
-      const queuedPts = user.queue.length / 3;
+      const queuedPts = track.queueWs.length;
       if (queuedPts <= 0) continue;
 
-      // Release at SAMPLE_HZ; speed up smoothly when >2 batches (~15 points) wait
-      let rate = SAMPLE_HZ;
-      if (queuedPts > 15) {
-        rate = SAMPLE_HZ * Math.min(6, 1 + (queuedPts - 15) / 15);
+      let rate = SAMPLE_HZ * 1.15;
+      if (queuedPts > 10) {
+        rate = SAMPLE_HZ * Math.min(6, 1.15 + (queuedPts - 10) / 12);
       }
 
-      // If huge backlog accumulated (e.g., tab resumed), flush surplus straight in
       let countToRelease = 0;
       if (queuedPts > 120) {
-        countToRelease = Math.floor(queuedPts - 30);
-        user.emitCarry = 0;
+        countToRelease = Math.floor(queuedPts - 24);
+        track.emitCarry = 0;
       } else {
-        user.emitCarry += rate * dt;
-        countToRelease = Math.min(Math.floor(user.emitCarry), queuedPts);
-        user.emitCarry -= countToRelease;
+        track.emitCarry += rate * dt;
+        countToRelease = Math.min(Math.floor(track.emitCarry), queuedPts);
+        track.emitCarry -= countToRelease;
       }
 
       if (countToRelease > 0) {
-        const floatCount = countToRelease * 3;
-        const chunk = user.queue.splice(0, floatCount);
-        for (let i = 0; i < chunk.length; i++) {
-          user.pts.push(chunk[i]);
+        const ptChunk = track.queuePts.splice(0, countToRelease * 3);
+        const wChunk = track.queueWs.splice(0, countToRelease);
+        for (let i = 0; i < ptChunk.length; i++) {
+          track.pts.push(ptChunk[i]);
         }
-        if (user.pts.length > maxFloats) {
-          user.pts.splice(0, user.pts.length - maxFloats);
+        for (let i = 0; i < wChunk.length; i++) {
+          track.ws.push(wChunk[i]);
         }
-        dirtyColor[user.c] = true;
+        if (track.ws.length > MAX_POINTS_PER_USER) {
+          const drop = track.ws.length - MAX_POINTS_PER_USER;
+          track.pts.splice(0, drop * 3);
+          track.ws.splice(0, drop);
+        }
+        dirtyColor[track.c] = true;
         releasedPoints += countToRelease;
       }
     }
+
+    const activeCount = activeUsers.size;
 
     // 2. Demo bots: 5 when count is 0, or forcedDemoCount if ?demo=N is set
     const botsActive = forcedDemoCount !== null ? forcedDemoCount > 0 : activeCount === 0;
@@ -385,18 +446,22 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
           const { xIn, yIn } = sampleBotSteering(bot, bot.simT);
           const pt = bot.brush.step(xIn, yIn, botStepDt);
           bot.pts.push(pt.x, pt.y, pt.z);
+          bot.ws.push(pt.w);
         }
         if (steps > 0) {
-          const cap = bots.length > 15 ? 240 * 3 : maxFloats;
-          if (bot.pts.length > cap) {
-            bot.pts.splice(0, bot.pts.length - cap);
+          const cap = bots.length > 15 ? 240 : MAX_POINTS_PER_USER;
+          if (bot.ws.length > cap) {
+            const drop = bot.ws.length - cap;
+            bot.pts.splice(0, drop * 3);
+            bot.ws.splice(0, drop);
           }
           dirtyColor[bot.c] = true;
           releasedPoints += steps;
         }
-      } else if (bot.pts.length > 0) {
-        // Real users arrived: gently dissolve idle bot trails so there's no sudden cut
-        bot.pts.splice(0, Math.min(bot.pts.length, 9));
+      } else if (bot.ws.length > 0) {
+        const drop = Math.min(bot.ws.length, 3);
+        bot.pts.splice(0, drop * 3);
+        bot.ws.splice(0, drop);
         dirtyColor[bot.c] = true;
       }
     }
@@ -409,7 +474,7 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
     const smoothK = 1 - Math.exp(-dt * 2.5);
     energy += (instantActivity - energy) * smoothK;
 
-    // 4. Rebuild ONLY colours whose data changed (fresh array reference for cables VarGetArray_v2)
+    // 4. Rebuild ONLY colours whose data changed (fresh array refs for cables VarGetArray_v2)
     const changed = new Array<boolean>(NUM_COLORS).fill(false);
 
     for (let c = 0; c < NUM_COLORS; c++) {
@@ -418,35 +483,46 @@ export function createSculpture(opts?: { demoCount?: number | null }): Sculpture
       changed[c] = true;
 
       const colorRibbons: number[][] = [];
+      const colorWidths: number[][] = [];
 
-      for (const user of users.values()) {
-        if (user.c !== c || user.pts.length < 6) continue;
-        const segments = prepareUserSegments(user.pts);
+      for (const track of tracks.values()) {
+        if (track.c !== c || track.ws.length < 2) continue;
+        const segments = prepareTrackSegments(track.pts, track.ws);
         for (let s = 0; s < segments.length; s++) {
           const seg = segments[s];
-          colorRibbons.push(seg);
+          colorRibbons.push(seg.pts);
+          colorWidths.push(seg.ws);
           if (symmetry === 3) {
-            colorRibbons.push(rotateY(seg, COS120, SIN120));
-            colorRibbons.push(rotateY(seg, COS240, SIN240));
+            colorRibbons.push(rotateY(seg.pts, COS120, SIN120));
+            colorWidths.push(seg.ws);
+            colorRibbons.push(rotateY(seg.pts, COS240, SIN240));
+            colorWidths.push(seg.ws);
           }
         }
       }
 
       for (let i = 0; i < bots.length; i++) {
         const bot = bots[i];
-        if (bot.c !== c || bot.pts.length < 6) continue;
-        colorRibbons.push(bot.pts.slice());
+        if (bot.c !== c || bot.ws.length < 2) continue;
+        const copyPts = bot.pts.slice();
+        const copyWs = bot.ws.slice();
+        colorRibbons.push(copyPts);
+        colorWidths.push(copyWs);
         if (symmetry === 3) {
-          colorRibbons.push(rotateY(bot.pts, COS120, SIN120));
-          colorRibbons.push(rotateY(bot.pts, COS240, SIN240));
+          colorRibbons.push(rotateY(copyPts, COS120, SIN120));
+          colorWidths.push(copyWs);
+          colorRibbons.push(rotateY(copyPts, COS240, SIN240));
+          colorWidths.push(copyWs);
         }
       }
 
       cachedRibbons[c] = colorRibbons;
+      cachedWidths[c] = colorWidths;
     }
 
     return {
       ribbons: cachedRibbons,
+      widths: cachedWidths,
       changed,
       count: activeCount,
       energy: Math.max(0, Math.min(1, energy)),

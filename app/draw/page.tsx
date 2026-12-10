@@ -24,6 +24,9 @@ type LocalPoint = {
   x: number;
   y: number;
   z: number;
+  w: number;
+  c: number;
+  breakBefore?: boolean;
 };
 
 type Ripple = {
@@ -92,9 +95,10 @@ function saveSeq(q: number) {
 export default function DrawPage() {
   const [identity, setIdentity] = useState<Identity>({ u: "", c: 0 });
   const [started, setStarted] = useState(false);
-  const [controlMode, setControlMode] = useState<"tilt" | "drag">("tilt");
+  const [controlMode, setControlMode] = useState<"draw" | "tilt">("tilt");
   const [sensorAvailable, setSensorAvailable] = useState(false);
   const [centeredFeedback, setCenteredFeedback] = useState(false);
+  const [hasTouchedOrb, setHasTouchedOrb] = useState(false);
   const [ripples, setRipples] = useState<Ripple[]>([]);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -105,28 +109,51 @@ export default function DrawPage() {
   const wantAwakeRef = useRef(false);
 
   const startedRef = useRef(false);
-  const controlModeRef = useRef<"tilt" | "drag">("tilt");
+  const controlModeRef = useRef<"draw" | "tilt">("tilt");
   const identityRef = useRef<Identity>({ u: "", c: 0 });
   const seqRef = useRef(0);
 
-  // Sensor & touch steering state (mutated at 60Hz without React re-renders)
+  // Tilt sensor state
   const sensorInputRef = useRef({ x: 0, y: 0 });
-  const touchInputRef = useRef({ x: 0, y: 0, activeUntil: 0, dragging: false });
   const liveVectorRef = useRef({ x: 0, y: 0 });
   const gotSensorRef = useRef(false);
   const lastBetaRef = useRef<number | null>(null);
   const neutralBetaRef = useRef<number | null>(null);
   const calibSamplesRef = useRef<number[]>([]);
   const calibStartRef = useRef<number>(0);
+
+  // Direct 3D finger sculpting state (inside orb)
+  const fingerRef = useRef({
+    down: false,
+    nx: 0,
+    ny: 0,
+    smoothNx: 0,
+    smoothNy: 0,
+    prevNx: 0,
+    prevNy: 0,
+    speed: 0,
+    needsBreak: true,
+    turntableAngle: 0,
+    lastEmitX: 0,
+    lastEmitY: 0,
+    lastEmitZ: 0,
+    hasLastEmit: false,
+  });
+
   const orbPulseAtRef = useRef<number>(0);
 
-  // Sampling & local trail buffer
+  // Sampling & local multi-stroke trail buffer
   const pendingWireRef = useRef<number[]>([]);
+  const pendingColorRef = useRef<number>(0);
+  const urgentFlushRef = useRef<boolean>(false);
   const localTrailRef = useRef<LocalPoint[]>([]);
   const rippleSeqRef = useRef(0);
 
   useEffect(() => {
     controlModeRef.current = controlMode;
+    if (controlMode === "draw") {
+      fingerRef.current.needsBreak = true;
+    }
   }, [controlMode]);
 
   // Initialize user id, color, seq, signal QR auto-dismiss immediately on scan, and harden mobile gestures
@@ -134,6 +161,7 @@ export default function DrawPage() {
     let active = true;
     const id = loadIdentity();
     identityRef.current = id;
+    pendingColorRef.current = id.c;
     seqRef.current = loadNextSeq();
     brushRef.current = createBrush(id.u);
     const sender = createStrokeSender();
@@ -180,6 +208,22 @@ export default function DrawPage() {
     }
   }
 
+  function flushNowIfPending() {
+    if (document.hidden || pendingWireRef.current.length < 4 || !senderRef.current) return;
+    const wire = pendingWireRef.current.splice(0, 400);
+    const batchColor = pendingColorRef.current;
+    seqRef.current += 1;
+    saveSeq(seqRef.current);
+    const batch: Batch = {
+      u: identityRef.current.u,
+      c: batchColor,
+      q: seqRef.current,
+      p: wire,
+      s: "phone",
+    };
+    void senderRef.current.sendBatch(batch);
+  }
+
   // Handle orientation listener, visibility pause/resume, sampling loop, live 3D orb preview, and batched flush
   useEffect(() => {
     if (!started) return;
@@ -207,7 +251,6 @@ export default function DrawPage() {
         calibStartRef.current = now;
         calibSamplesRef.current = [e.beta];
         setSensorAvailable(true);
-        setControlMode("tilt");
       }
 
       // Calibrate neutralBeta as the mean over the first 0.25 s of sensor events
@@ -227,17 +270,55 @@ export default function DrawPage() {
 
     window.addEventListener("deviceorientation", onOrientation, true);
 
-    // 1.2 s sensor watchdog -> automatically switch to Drag mode if no motion sensor events arrive
+    // 1.2 s sensor watchdog -> automatically switch to direct Draw mode if no motion sensors arrive
     watchdogTimer = window.setTimeout(() => {
       if (!gotSensorRef.current) {
         setSensorAvailable(false);
-        setControlMode("drag");
+        setControlMode("draw");
       }
     }, 1200);
 
     let lastFrameMs = performance.now();
     let sampleAccum = 0;
     const sampleInterval = 1 / SAMPLE_HZ;
+
+    function pushWirePoint(
+      x: number,
+      y: number,
+      z: number,
+      w: number,
+      breakBefore: boolean,
+    ) {
+      const c = identityRef.current.c;
+      // If user just changed color, flush previous color batch before switching pendingColorRef
+      if (pendingWireRef.current.length >= 4 && pendingColorRef.current !== c) {
+        flushNowIfPending();
+      }
+      pendingColorRef.current = c;
+
+      const qx = clamp(Math.round(x * Q), -Q, Q);
+      const qy = clamp(Math.round(y * Q), -Q, Q);
+      const qz = clamp(Math.round(z * Q), -Q, Q);
+      // w = 0 encodes an explicit pen-up/pen-down segment break for clean multi-stroke drawing
+      const qw = breakBefore ? 0 : clamp(Math.round(w * Q), 160, Q);
+
+      pendingWireRef.current.push(qx, qy, qz, qw);
+      if (pendingWireRef.current.length > 400) {
+        pendingWireRef.current.splice(0, pendingWireRef.current.length - 400);
+      }
+
+      localTrailRef.current.push({
+        x: qx / Q,
+        y: qy / Q,
+        z: qz / Q,
+        w: breakBefore ? 0.45 : qw / Q,
+        c,
+        breakBefore,
+      });
+      if (localTrailRef.current.length > 260) {
+        localTrailRef.current.shift();
+      }
+    }
 
     function drawPreview(nowMs: number) {
       const canvas = previewCanvasRef.current;
@@ -246,8 +327,8 @@ export default function DrawPage() {
       if (!ctx) return;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const cssW = canvas.clientWidth || 260;
-      const cssH = canvas.clientHeight || 260;
+      const cssW = canvas.clientWidth || 280;
+      const cssH = canvas.clientHeight || 280;
       const targetW = Math.round(cssW * dpr);
       const targetH = Math.round(cssH * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -263,11 +344,12 @@ export default function DrawPage() {
       const cy = cssH / 2;
       const radius = Math.min(cssW, cssH) * 0.43;
       const color = PALETTE[identityRef.current.c];
+      const f = fingerRef.current;
       const vx = liveVectorRef.current.x;
       const vy = liveVectorRef.current.y;
       const mag = Math.min(1, Math.hypot(vx, vy));
 
-      // Subtle 3D globe latitude / longitude wireframe so the orb reads as a 3D sculpture
+      // Subtle 3D globe latitude / longitude guides
       ctx.strokeStyle = "rgba(255,255,255,0.08)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -275,59 +357,144 @@ export default function DrawPage() {
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.ellipse(cx, cy, radius, radius * 0.34, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx, cy, radius, radius * 0.32, 0, 0, Math.PI * 2);
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.ellipse(cx, cy, radius * 0.34, radius, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx, cy, radius * 0.32, radius, 0, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Dynamic edge chevrons lighting up in the active steering direction
-      const dirs: Array<{ dx: number; dy: number; active: number }> = [
-        { dx: 0, dy: -1, active: Math.max(0, vy) },
-        { dx: 0, dy: 1, active: Math.max(0, -vy) },
-        { dx: -1, dy: 0, active: Math.max(0, -vx) },
-        { dx: 1, dy: 0, active: Math.max(0, vx) },
-      ];
-      for (const d of dirs) {
-        const ax = cx + d.dx * (radius + 9);
-        const ay = cy + d.dy * (radius + 9);
-        ctx.fillStyle = d.active > 0.08 ? color : "rgba(255,255,255,0.22)";
-        ctx.globalAlpha = d.active > 0.08 ? 0.45 + 0.55 * d.active : 0.35;
+      // View rotation matches the slow turntable so finger drawings stay anchored visually under your thumb
+      const viewAngle = -f.turntableAngle;
+      const cosV = Math.cos(viewAngle);
+      const sinV = Math.sin(viewAngle);
+
+      // Render multi-color 3D-projected trails with calligraphic width
+      const trail = localTrailRef.current;
+      if (trail.length >= 2) {
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+
+        for (let i = 1; i < trail.length; i++) {
+          const prev = trail[i - 1];
+          const curr = trail[i];
+          if (curr.breakBefore || prev.c !== curr.c) continue;
+
+          const t = i / (trail.length - 1);
+
+          // Rotate into current turntable front view
+          const px = prev.x * cosV - prev.z * sinV;
+          const pz = prev.x * sinV + prev.z * cosV;
+          const qx = curr.x * cosV - curr.z * sinV;
+          const qz = curr.x * sinV + curr.z * cosV;
+
+          const pScale = 1 / (1.88 - pz * 0.48);
+          const cScale = 1 / (1.88 - qz * 0.48);
+          const x0 = cx + px * radius * 1.48 * pScale;
+          const y0 = cy - prev.y * radius * 1.48 * pScale;
+          const x1 = cx + qx * radius * 1.48 * cScale;
+          const y1 = cy - curr.y * radius * 1.48 * cScale;
+
+          const depthAlpha = clamp(0.35 + (qz + 1) * 0.38, 0.18, 1);
+          ctx.strokeStyle = PALETTE[curr.c];
+          ctx.globalAlpha = (0.08 + 0.92 * t * t) * depthAlpha;
+          ctx.lineWidth = (1.1 + curr.w * 4.4) * (0.45 + 0.55 * t);
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.stroke();
+        }
+
+        // Bright incandescent comet head at latest point
+        const head = trail[trail.length - 1];
+        const hx3 = head.x * cosV - head.z * sinV;
+        const hz3 = head.x * sinV + head.z * cosV;
+        const hScale = 1 / (1.88 - hz3 * 0.48);
+        const hx = cx + hx3 * radius * 1.48 * hScale;
+        const hy = cy - head.y * radius * 1.48 * hScale;
+        const headColor = PALETTE[head.c];
+
+        ctx.globalAlpha = 0.38;
+        ctx.fillStyle = headColor;
         ctx.beginPath();
-        ctx.arc(ax, ay, 2.2 + d.active * 2.2, 0, Math.PI * 2);
+        ctx.arc(hx, hy, 12, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
         ctx.fill();
       }
-      ctx.globalAlpha = 1;
 
-      // Live steering vector tether + bubble (shows exactly where tilt/finger is steering)
-      const stickX = cx + vx * radius * 0.72;
-      const stickY = cy - vy * radius * 0.72;
+      // Tilt mode directional rim dots + live steering reticle
+      if (controlModeRef.current === "tilt" && !f.down) {
+        const dirs: Array<{ dx: number; dy: number; active: number }> = [
+          { dx: 0, dy: -1, active: Math.max(0, vy) },
+          { dx: 0, dy: 1, active: Math.max(0, -vy) },
+          { dx: -1, dy: 0, active: Math.max(0, -vx) },
+          { dx: 1, dy: 0, active: Math.max(0, vx) },
+        ];
+        for (const d of dirs) {
+          const ax = cx + d.dx * (radius + 9);
+          const ay = cy + d.dy * (radius + 9);
+          ctx.fillStyle = d.active > 0.08 ? color : "rgba(255,255,255,0.22)";
+          ctx.globalAlpha = d.active > 0.08 ? 0.5 + 0.5 * d.active : 0.35;
+          ctx.beginPath();
+          ctx.arc(ax, ay, 2.2 + d.active * 2.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
 
-      if (mag > 0.04) {
+        const stickX = cx + vx * radius * 0.68;
+        const stickY = cy - vy * radius * 0.68;
+        if (mag > 0.05) {
+          ctx.strokeStyle = color;
+          ctx.globalAlpha = 0.25 + 0.3 * mag;
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(stickX, stickY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        ctx.globalAlpha = 0.22 + 0.38 * mag;
         ctx.strokeStyle = color;
-        ctx.globalAlpha = 0.25 + 0.3 * mag;
         ctx.lineWidth = 1.5;
-        ctx.setLineDash([4, 4]);
         ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(stickX, stickY);
+        ctx.arc(stickX, stickY, 9 + mag * 4, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.setLineDash([]);
       }
 
-      ctx.globalAlpha = 0.2 + 0.35 * mag;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.arc(stickX, stickY, 10 + mag * 4, 0, Math.PI * 2);
-      ctx.stroke();
+      // Live finger halo when sculpting directly inside the orb
+      if (f.down) {
+        const fx = cx + f.smoothNx * radius;
+        const fy = cy - f.smoothNy * radius;
+        ctx.globalAlpha = 0.45;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 16 + f.speed * 8, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (controlModeRef.current === "draw" && trail.length < 3) {
+        // Gentle inviting figure-8 ghost preview before the first touch in Draw mode
+        const gt = nowMs * 0.0022;
+        const gx = cx + Math.sin(gt) * radius * 0.46;
+        const gy = cy + Math.sin(gt * 2) * radius * 0.24;
+        ctx.globalAlpha = 0.35;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(gx, gy, 10, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 0.75;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(gx, gy, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
-      ctx.globalAlpha = 0.7;
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(stickX, stickY, 3, 0, Math.PI * 2);
-      ctx.fill();
       ctx.globalAlpha = 1;
 
       // Pulse feedback shockwave ring inside the orb
@@ -340,53 +507,6 @@ export default function DrawPage() {
         ctx.beginPath();
         ctx.arc(cx, cy, 12 + eased * radius * 0.92, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.globalAlpha = 1;
-      }
-
-      // 3D-projected glowing trail of the user's last 100 points
-      const trail = localTrailRef.current;
-      if (trail.length >= 2) {
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-
-        for (let i = 1; i < trail.length; i++) {
-          const prev = trail[i - 1];
-          const curr = trail[i];
-          const t = i / (trail.length - 1);
-
-          const pScale = 1 / (1.85 - prev.z * 0.45);
-          const cScale = 1 / (1.85 - curr.z * 0.45);
-          const x0 = cx + prev.x * radius * 1.45 * pScale;
-          const y0 = cy - prev.y * radius * 1.45 * pScale;
-          const x1 = cx + curr.x * radius * 1.45 * cScale;
-          const y1 = cy - curr.y * radius * 1.45 * cScale;
-
-          ctx.strokeStyle = color;
-          ctx.globalAlpha = 0.08 + 0.92 * t * t;
-          ctx.lineWidth = 1.4 + t * 4.4;
-          ctx.beginPath();
-          ctx.moveTo(x0, y0);
-          ctx.lineTo(x1, y1);
-          ctx.stroke();
-        }
-
-        // Bright incandescent ribbon head
-        const head = trail[trail.length - 1];
-        const hScale = 1 / (1.85 - head.z * 0.45);
-        const hx = cx + head.x * radius * 1.45 * hScale;
-        const hy = cy - head.y * radius * 1.45 * hScale;
-
-        ctx.globalAlpha = 0.35;
-        ctx.fillStyle = color;
-        ctx.beginPath();
-        ctx.arc(hx, hy, 12, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = "#ffffff";
-        ctx.beginPath();
-        ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
-        ctx.fill();
       }
 
       ctx.restore();
@@ -407,42 +527,71 @@ export default function DrawPage() {
       const brush = brushRef.current;
       if (!brush) return;
 
-      // Touch drag always steers when active, or when user explicitly chose Drag mode
-      const useTouch =
-        controlModeRef.current === "drag" ||
-        touchInputRef.current.dragging ||
-        nowMs < touchInputRef.current.activeUntil;
+      const f = fingerRef.current;
+      // Gentle turntable rotation wraps 2D finger gestures organically around the 3D sphere
+      f.turntableAngle += dt * 0.24;
 
-      const rawX = useTouch ? touchInputRef.current.x : sensorInputRef.current.x;
-      const rawY = useTouch ? touchInputRef.current.y : sensorInputRef.current.y;
+      if (f.down) {
+        // Smooth finger tracking eliminates touch jitter while staying ultra responsive
+        const follow = 1 - Math.exp(-dt * 26);
+        f.smoothNx += (f.nx - f.smoothNx) * follow;
+        f.smoothNy += (f.ny - f.smoothNy) * follow;
 
-      // Smoothly ease touch input back toward neutral after lifting finger in Drag mode
-      if (!touchInputRef.current.dragging && nowMs >= touchInputRef.current.activeUntil) {
-        const decay = Math.exp(-dt * 4);
-        touchInputRef.current.x *= decay;
-        touchInputRef.current.y *= decay;
+        const moveDist = Math.hypot(f.smoothNx - f.prevNx, f.smoothNy - f.prevNy);
+        const instSpeed = clamp(moveDist / Math.max(dt, 0.008) / 2.2, 0, 1);
+        f.speed += (instSpeed - f.speed) * (1 - Math.exp(-dt * 12));
+        f.prevNx = f.smoothNx;
+        f.prevNy = f.smoothNy;
       }
 
-      liveVectorRef.current.x += (rawX - liveVectorRef.current.x) * Math.min(1, dt * 16);
-      liveVectorRef.current.y += (rawY - liveVectorRef.current.y) * Math.min(1, dt * 16);
+      liveVectorRef.current.x +=
+        (sensorInputRef.current.x - liveVectorRef.current.x) * Math.min(1, dt * 14);
+      liveVectorRef.current.y +=
+        (sensorInputRef.current.y - liveVectorRef.current.y) * Math.min(1, dt * 14);
 
       sampleAccum += dt;
       while (sampleAccum >= sampleInterval) {
         sampleAccum -= sampleInterval;
-        const qPt = brush.stepQuantized(rawX, rawY, sampleInterval);
-        pendingWireRef.current.push(qPt[0], qPt[1], qPt[2], qPt[3]);
-        if (pendingWireRef.current.length > 400) {
-          pendingWireRef.current.splice(0, pendingWireRef.current.length - 400);
-        }
 
-        localTrailRef.current.push({
-          x: qPt[0] / Q,
-          y: qPt[1] / Q,
-          z: qPt[2] / Q,
-        });
-        if (localTrailRef.current.length > 100) {
-          localTrailRef.current.shift();
+        if (f.down) {
+          // Direct 3D spherical-hemisphere sculpting from finger coordinates
+          const rShell = brush.getRadius(f.speed * 0.08);
+          const lx = f.smoothNx * rShell;
+          const ly = f.smoothNy * rShell;
+          const lzSq = Math.max(0.02, rShell * rShell - lx * lx - ly * ly);
+          const lz = Math.sqrt(lzSq);
+
+          const cosA = Math.cos(f.turntableAngle);
+          const sinA = Math.sin(f.turntableAngle);
+          const wx = lx * cosA + lz * sinA;
+          const wy = ly;
+          const wz = -lx * sinA + lz * cosA;
+
+          const moved3D = f.hasLastEmit
+            ? Math.hypot(wx - f.lastEmitX, wy - f.lastEmitY, wz - f.lastEmitZ)
+            : 1;
+
+          // Emit when starting a new stroke or when finger moved enough to carve a curve
+          if (f.needsBreak || moved3D > 0.012) {
+            const w = clamp(0.26 + 0.74 * f.speed, 0.24, 1);
+            pushWirePoint(wx, wy, wz, w, f.needsBreak);
+            f.needsBreak = false;
+            f.lastEmitX = wx;
+            f.lastEmitY = wy;
+            f.lastEmitZ = wz;
+            f.hasLastEmit = true;
+            brush.setFromPoint(wx, wy, wz);
+          }
+        } else if (controlModeRef.current === "tilt") {
+          // Smooth 3D spherical-momentum wand when in Tilt mode
+          const pt = brush.step(
+            sensorInputRef.current.x,
+            sensorInputRef.current.y,
+            sampleInterval,
+          );
+          pushWirePoint(pt.x, pt.y, pt.z, pt.w, false);
         }
+        // In Draw mode when finger is lifted: stay cleanly paused so strokes stay crisp!
       }
 
       drawPreview(nowMs);
@@ -450,16 +599,26 @@ export default function DrawPage() {
 
     function scheduleNextFlush() {
       if (stopped) return;
-      const delay = senderRef.current?.getBatchMs() ?? 500;
+      const baseDelay = senderRef.current?.getBatchMs() ?? 500;
+      // Snappier initial flush on fresh strokes, while respecting 429 backoff whenever rate-limited
+      const delay =
+        baseDelay > 500
+          ? baseDelay
+          : urgentFlushRef.current
+            ? 180
+            : 320;
+      urgentFlushRef.current = false;
+
       flushTimer = window.setTimeout(async () => {
         if (stopped) return;
         if (!document.hidden && pendingWireRef.current.length >= 4 && senderRef.current) {
           const wire = pendingWireRef.current.splice(0, 400);
+          const batchColor = pendingColorRef.current;
           seqRef.current += 1;
           saveSeq(seqRef.current);
           const batch: Batch = {
             u: identityRef.current.u,
-            c: identityRef.current.c,
+            c: batchColor,
             q: seqRef.current,
             p: wire,
             s: "phone",
@@ -517,21 +676,50 @@ export default function DrawPage() {
 
     Promise.all([pOri, pMot]).then(([oriResult]) => {
       if (oriResult !== "granted") {
-        setControlMode("drag");
+        setControlMode("draw");
       }
       setStarted(true);
     });
   }
 
-  function updateTouchFromPointer(clientX: number, clientY: number) {
+  function handleSelectColor(nextColor: number) {
+    if (nextColor === identityRef.current.c) return;
+    flushNowIfPending();
+    const updated = { ...identityRef.current, c: nextColor };
+    identityRef.current = updated;
+    pendingColorRef.current = nextColor;
+    fingerRef.current.needsBreak = true;
+    setIdentity(updated);
+    try {
+      window.localStorage.setItem(STORAGE_COLOR, String(nextColor));
+      navigator.vibrate?.(12);
+    } catch {}
+  }
+
+  function updateFingerFromPointer(clientX: number, clientY: number, snap = false) {
     const rect = orbWrapRef.current?.getBoundingClientRect();
     const cx = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
     const cy = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
-    const half = rect ? rect.width * 0.44 : Math.min(window.innerWidth, window.innerHeight) * 0.36;
+    const radius = rect ? rect.width * 0.43 : Math.min(window.innerWidth, window.innerHeight) * 0.36;
 
-    touchInputRef.current.x = clamp((clientX - cx) / half, -1, 1);
-    touchInputRef.current.y = clamp(-(clientY - cy) / half, -1, 1);
-    touchInputRef.current.activeUntil = performance.now() + 900;
+    let nx = (clientX - cx) / radius;
+    let ny = -(clientY - cy) / radius;
+    const dist = Math.hypot(nx, ny);
+    if (dist > 0.96) {
+      nx = (nx / dist) * 0.96;
+      ny = (ny / dist) * 0.96;
+    }
+
+    const f = fingerRef.current;
+    f.nx = nx;
+    f.ny = ny;
+    if (snap) {
+      f.smoothNx = nx;
+      f.smoothNy = ny;
+      f.prevNx = nx;
+      f.prevNy = ny;
+      f.speed = 0.25;
+    }
   }
 
   function triggerPing(clientX?: number, clientY?: number) {
@@ -569,19 +757,26 @@ export default function DrawPage() {
   function handleOrbPointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (!started) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    touchInputRef.current.dragging = true;
-    updateTouchFromPointer(e.clientX, e.clientY);
+    const f = fingerRef.current;
+    f.down = true;
+    f.needsBreak = true;
+    urgentFlushRef.current = true;
+    if (!hasTouchedOrb) setHasTouchedOrb(true);
+    updateFingerFromPointer(e.clientX, e.clientY, true);
   }
 
   function handleOrbPointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    if (!started || !touchInputRef.current.dragging) return;
-    updateTouchFromPointer(e.clientX, e.clientY);
+    if (!started || !fingerRef.current.down) return;
+    updateFingerFromPointer(e.clientX, e.clientY, false);
   }
 
   function handleOrbPointerUp() {
     if (!started) return;
-    touchInputRef.current.dragging = false;
-    touchInputRef.current.activeUntil = performance.now() + 650;
+    const f = fingerRef.current;
+    f.down = false;
+    f.needsBreak = true;
+    // Flush finished finger stroke immediately so it lands cleanly on the big screen
+    flushNowIfPending();
   }
 
   const colorHex = PALETTE[identity.c];
@@ -589,7 +784,7 @@ export default function DrawPage() {
 
   return (
     <div
-      className="fixed inset-0 h-[100dvh] w-full overflow-hidden select-none touch-none overscroll-none"
+      className="fixed inset-0 h-[100dvh] w-full overflow-hidden select-none touch-none overscroll-none transition-colors duration-300"
       style={{
         backgroundColor: colorHex,
         color: "#05070C",
@@ -636,12 +831,12 @@ export default function DrawPage() {
                 You are {colorName}
               </p>
               <h1 className="text-4xl font-semibold tracking-tight sm:text-5xl">
-                Hold &amp; tilt to draw
+                Draw in 3D light
               </h1>
             </div>
             <div className="flex flex-col gap-1.5 text-sm font-medium opacity-80">
-              <p>Tilt your phone or drag the orb to steer your light</p>
-              <p>Tap Pulse anytime to flash on the big screen</p>
+              <p>Sketch inside the orb or tilt your phone to sculpt ribbons</p>
+              <p>Tap Pulse anytime to flash your trail on the big screen</p>
             </div>
           </div>
 
@@ -650,8 +845,8 @@ export default function DrawPage() {
           </div>
         </button>
       ) : (
-        <div className="flex h-full w-full flex-col items-center justify-between px-6 py-7 text-center">
-          {/* Top header: color identity + live status + Tilt/Drag toggle */}
+        <div className="flex h-full w-full flex-col items-center justify-between px-5 py-6 text-center">
+          {/* Top header: color identity + live status + Draw/Tilt toggle */}
           <header className="flex w-full max-w-sm items-center justify-between gap-3">
             <div className="flex flex-col items-start text-left">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.24em] opacity-75">
@@ -659,7 +854,7 @@ export default function DrawPage() {
                 Live · {colorName}
               </div>
               <h1 className="text-xl font-semibold tracking-tight">
-                {controlMode === "tilt" ? "Tilt to steer" : "Drag to steer"}
+                {controlMode === "tilt" ? "Tilt or draw" : "Draw on orb"}
               </h1>
             </div>
 
@@ -667,8 +862,19 @@ export default function DrawPage() {
               <div className="inline-flex rounded-full bg-[#05070C]/15 p-1 text-xs font-semibold">
                 <button
                   type="button"
+                  onClick={() => setControlMode("draw")}
+                  className={`cursor-pointer rounded-full px-3.5 py-1 transition ${
+                    controlMode === "draw"
+                      ? "bg-[#05070C] text-white shadow-sm"
+                      : "text-[#05070C]/75"
+                  }`}
+                >
+                  Draw
+                </button>
+                <button
+                  type="button"
                   onClick={() => setControlMode("tilt")}
-                  className={`cursor-pointer rounded-full px-3 py-1 transition ${
+                  className={`cursor-pointer rounded-full px-3.5 py-1 transition ${
                     controlMode === "tilt"
                       ? "bg-[#05070C] text-white shadow-sm"
                       : "text-[#05070C]/75"
@@ -676,30 +882,19 @@ export default function DrawPage() {
                 >
                   Tilt
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setControlMode("drag")}
-                  className={`cursor-pointer rounded-full px-3 py-1 transition ${
-                    controlMode === "drag"
-                      ? "bg-[#05070C] text-white shadow-sm"
-                      : "text-[#05070C]/75"
-                  }`}
-                >
-                  Drag
-                </button>
               </div>
             )}
           </header>
 
-          {/* Center tactile 3D orb: live trail + live steering bubble + direct drag touchpad */}
-          <div className="flex flex-col items-center gap-4">
+          {/* Center tactile 3D orb: direct 3D finger sculpting + multi-color trail preview */}
+          <div className="flex flex-col items-center gap-3.5">
             <div
               ref={orbWrapRef}
               onPointerDown={handleOrbPointerDown}
               onPointerMove={handleOrbPointerMove}
               onPointerUp={handleOrbPointerUp}
               onPointerCancel={handleOrbPointerUp}
-              className="relative h-72 w-72 cursor-grab rounded-full bg-[#05070C] p-2.5 shadow-[0_24px_60px_rgba(5,7,12,0.45)] ring-2 ring-[#05070C]/20 active:cursor-grabbing sm:h-80 sm:w-80"
+              className="relative h-72 w-72 cursor-crosshair rounded-full bg-[#05070C] p-2.5 shadow-[0_24px_60px_rgba(5,7,12,0.45)] ring-2 ring-[#05070C]/20 sm:h-80 sm:w-80"
             >
               <canvas
                 ref={previewCanvasRef}
@@ -709,37 +904,72 @@ export default function DrawPage() {
 
             <p className="max-w-xs text-xs font-medium opacity-75">
               {controlMode === "tilt"
-                ? "Tilt phone in any direction — or slide inside the orb"
-                : "Slide your finger inside the orb to steer your ribbon"}
+                ? "Tilt your phone to glide — or sketch right inside the orb"
+                : hasTouchedOrb
+                  ? "Lift and touch anywhere on the orb for a new ribbon"
+                  : "Sketch curves, loops, or spirals inside the orb"}
             </p>
           </div>
 
-          {/* Bottom thumb-friendly action dock */}
-          <div className="flex w-full max-w-sm items-center justify-center gap-3 pb-1">
-            {controlMode === "tilt" && sensorAvailable && (
+          {/* Bottom controls: live 8-colour palette bar + Pulse light / Re-center */}
+          <div className="flex w-full max-w-sm flex-col items-center gap-3 pb-1">
+            {/* Live colour switcher */}
+            <div
+              className="inline-flex items-center gap-2 rounded-full bg-[#05070C]/85 px-3.5 py-2 shadow-lg backdrop-blur-md"
+              role="radiogroup"
+              aria-label="Choose ribbon colour"
+            >
+              {PALETTE.map((hex, idx) => {
+                const active = idx === identity.c;
+                return (
+                  <button
+                    key={hex}
+                    type="button"
+                    aria-label={PALETTE_NAMES[idx]}
+                    aria-checked={active}
+                    role="radio"
+                    onClick={() => handleSelectColor(idx)}
+                    className={`h-6 w-6 cursor-pointer rounded-full transition-transform ${
+                      active
+                        ? "scale-115 ring-2 ring-white ring-offset-2 ring-offset-[#05070C]"
+                        : "opacity-75 hover:scale-105 hover:opacity-100"
+                    }`}
+                    style={{
+                      backgroundColor: hex,
+                      boxShadow: active ? `0 0 12px ${hex}` : "none",
+                    }}
+                  />
+                );
+              })}
+            </div>
+
+            {/* Action dock */}
+            <div className="flex w-full items-center justify-center gap-2.5">
+              {controlMode === "tilt" && sensorAvailable && (
+                <button
+                  type="button"
+                  onClick={handleRecenter}
+                  className="inline-flex h-12 cursor-pointer items-center justify-center rounded-full border-2 border-[#05070C]/25 bg-[#05070C]/10 px-5 text-sm font-semibold tracking-wide text-[#05070C] transition active:scale-95"
+                >
+                  {centeredFeedback ? "Centered ✓" : "Re-center"}
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={handleRecenter}
-                className="inline-flex h-13 cursor-pointer items-center justify-center rounded-full border-2 border-[#05070C]/25 bg-[#05070C]/10 px-5 text-sm font-semibold tracking-wide text-[#05070C] transition active:scale-95"
+                onClick={(e) => triggerPing(e.clientX, e.clientY)}
+                className="inline-flex h-12 flex-1 cursor-pointer items-center justify-center gap-2.5 rounded-full bg-[#05070C] px-7 text-sm font-semibold tracking-wide text-white shadow-xl transition active:scale-95"
               >
-                {centeredFeedback ? "Centered ✓" : "Re-center"}
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{
+                    backgroundColor: colorHex,
+                    boxShadow: `0 0 12px ${colorHex}`,
+                  }}
+                />
+                Pulse light
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={(e) => triggerPing(e.clientX, e.clientY)}
-              className="inline-flex h-13 flex-1 cursor-pointer items-center justify-center gap-2.5 rounded-full bg-[#05070C] px-7 text-sm font-semibold tracking-wide text-white shadow-xl transition active:scale-95"
-            >
-              <span
-                className="h-2.5 w-2.5 rounded-full"
-                style={{
-                  backgroundColor: colorHex,
-                  boxShadow: `0 0 12px ${colorHex}`,
-                }}
-              />
-              Pulse light
-            </button>
+            </div>
           </div>
         </div>
       )}

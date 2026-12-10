@@ -155,16 +155,16 @@ function makePaletteLinearColor(hex: string): THREE.Color {
 }
 
 function createColorLayer(hex: string, initialPts: number): ColorLayer {
-  const capPts = Math.max(256, initialPts);
+  const capPts = Math.max(512, initialPts);
   const pos = new Float32Array(capPts * 2 * 3);
   const tan = new Float32Array(capPts * 2 * 3);
-  const param = new Float32Array(capPts * 2 * 2);
+  const param = new Float32Array(capPts * 2 * 3);
   const idx = new Uint32Array(capPts * 6);
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
   geo.setAttribute("aTangent", new THREE.BufferAttribute(tan, 3));
-  geo.setAttribute("aParam", new THREE.BufferAttribute(param, 2));
+  geo.setAttribute("aParam", new THREE.BufferAttribute(param, 3));
   geo.setIndex(new THREE.BufferAttribute(idx, 1));
   geo.setDrawRange(0, 0);
 
@@ -191,11 +191,43 @@ function createColorLayer(hex: string, initialPts: number): ColorLayer {
   return { geo, mat, mesh, pos, tan, param, idx, capPts };
 }
 
-function updateColorLayer(layer: ColorLayer, ribbons: number[][]) {
+// Reusable scratch buffers for Catmull-Rom spline subdivision (zero GC pressure per frame)
+let scratchX = new Float32Array(2048);
+let scratchY = new Float32Array(2048);
+let scratchZ = new Float32Array(2048);
+let scratchW = new Float32Array(2048);
+
+function ensureScratch(needed: number) {
+  if (needed <= scratchX.length) return;
+  const next = Math.max(needed + 512, scratchX.length * 2);
+  scratchX = new Float32Array(next);
+  scratchY = new Float32Array(next);
+  scratchZ = new Float32Array(next);
+  scratchW = new Float32Array(next);
+}
+
+function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
+function updateColorLayer(
+  layer: ColorLayer,
+  ribbons: number[][],
+  widths: number[][] | undefined,
+  subdiv: number,
+) {
   let totalPts = 0;
   for (let r = 0; r < ribbons.length; r++) {
-    const pts = ribbons[r];
-    if (pts.length >= 6) totalPts += pts.length / 3;
+    const nPts = Math.floor(ribbons[r].length / 3);
+    if (nPts >= 2) totalPts += (nPts - 1) * subdiv + 1;
   }
 
   if (totalPts < 2) {
@@ -205,15 +237,15 @@ function updateColorLayer(layer: ColorLayer, ribbons: number[][]) {
 
   // Grow backing arrays dynamically if needed
   if (totalPts > layer.capPts) {
-    const nextCap = Math.max(totalPts + 1024, Math.floor(layer.capPts * 1.5));
+    const nextCap = Math.max(totalPts + 2048, Math.floor(layer.capPts * 1.5));
     layer.capPts = nextCap;
     layer.pos = new Float32Array(nextCap * 2 * 3);
     layer.tan = new Float32Array(nextCap * 2 * 3);
-    layer.param = new Float32Array(nextCap * 2 * 2);
+    layer.param = new Float32Array(nextCap * 2 * 3);
     layer.idx = new Uint32Array(nextCap * 6);
     layer.geo.setAttribute("position", new THREE.BufferAttribute(layer.pos, 3));
     layer.geo.setAttribute("aTangent", new THREE.BufferAttribute(layer.tan, 3));
-    layer.geo.setAttribute("aParam", new THREE.BufferAttribute(layer.param, 2));
+    layer.geo.setAttribute("aParam", new THREE.BufferAttribute(layer.param, 3));
     layer.geo.setIndex(new THREE.BufferAttribute(layer.idx, 1));
   }
 
@@ -223,24 +255,67 @@ function updateColorLayer(layer: ColorLayer, ribbons: number[][]) {
 
   for (let r = 0; r < ribbons.length; r++) {
     const pts = ribbons[r];
+    const ws = widths?.[r];
     const nPts = Math.floor(pts.length / 3);
     if (nPts < 2) continue;
 
-    const baseVertex = vCursor;
-    const invSpan = 1 / (nPts - 1);
+    // Build smooth Catmull-Rom curve points into scratch buffers
+    const subCount = (nPts - 1) * subdiv + 1;
+    ensureScratch(subCount);
 
-    for (let i = 0; i < nPts; i++) {
-      const i3 = i * 3;
-      const x = pts[i3];
-      const y = pts[i3 + 1];
-      const z = pts[i3 + 2];
+    let outIdx = 0;
+    for (let i = 0; i < nPts - 1; i++) {
+      const i0 = Math.max(0, i - 1);
+      const i1 = i;
+      const i2 = i + 1;
+      const i3 = Math.min(nPts - 1, i + 2);
+
+      const x0 = pts[i0 * 3], y0 = pts[i0 * 3 + 1], z0 = pts[i0 * 3 + 2];
+      const x1 = pts[i1 * 3], y1 = pts[i1 * 3 + 1], z1 = pts[i1 * 3 + 2];
+      const x2 = pts[i2 * 3], y2 = pts[i2 * 3 + 1], z2 = pts[i2 * 3 + 2];
+      const x3 = pts[i3 * 3], y3 = pts[i3 * 3 + 1], z3 = pts[i3 * 3 + 2];
+
+      const w1 = ws && i1 < ws.length ? ws[i1] : 0.55;
+      const w2 = ws && i2 < ws.length ? ws[i2] : 0.55;
+
+      const steps = i === nPts - 2 ? subdiv + 1 : subdiv;
+      for (let s = 0; s < steps; s++) {
+        const t = s / subdiv;
+        if (s === 0) {
+          scratchX[outIdx] = x1;
+          scratchY[outIdx] = y1;
+          scratchZ[outIdx] = z1;
+          scratchW[outIdx] = w1;
+        } else if (s === subdiv) {
+          scratchX[outIdx] = x2;
+          scratchY[outIdx] = y2;
+          scratchZ[outIdx] = z2;
+          scratchW[outIdx] = w2;
+        } else {
+          scratchX[outIdx] = catmullRom(x0, x1, x2, x3, t);
+          scratchY[outIdx] = catmullRom(y0, y1, y2, y3, t);
+          scratchZ[outIdx] = catmullRom(z0, z1, z2, z3, t);
+          scratchW[outIdx] = w1 + (w2 - w1) * t;
+        }
+        outIdx++;
+      }
+    }
+
+    const baseVertex = vCursor;
+    const invSpan = 1 / Math.max(1, outIdx - 1);
+
+    for (let i = 0; i < outIdx; i++) {
+      const x = scratchX[i];
+      const y = scratchY[i];
+      const z = scratchZ[i];
+      const pressure = scratchW[i];
 
       // Central difference tangent for silky-smooth bends
-      const prev = i > 0 ? (i - 1) * 3 : i3;
-      const next = i < nPts - 1 ? (i + 1) * 3 : i3;
-      let tx = pts[next] - pts[prev];
-      let ty = pts[next + 1] - pts[prev + 1];
-      let tz = pts[next + 2] - pts[prev + 2];
+      const prev = i > 0 ? i - 1 : i;
+      const next = i < outIdx - 1 ? i + 1 : i;
+      let tx = scratchX[next] - scratchX[prev];
+      let ty = scratchY[next] - scratchY[prev];
+      let tz = scratchZ[next] - scratchZ[prev];
       const len = Math.hypot(tx, ty, tz);
       if (len > 1e-6) {
         tx /= len;
@@ -254,7 +329,6 @@ function updateColorLayer(layer: ColorLayer, ribbons: number[][]) {
 
       const u = i * invSpan;
       const pOff0 = vCursor * 3;
-      const uvOff0 = vCursor * 2;
 
       // Left edge vertex (side = -1)
       pos[pOff0] = x;
@@ -263,25 +337,26 @@ function updateColorLayer(layer: ColorLayer, ribbons: number[][]) {
       tan[pOff0] = tx;
       tan[pOff0 + 1] = ty;
       tan[pOff0 + 2] = tz;
-      param[uvOff0] = u;
-      param[uvOff0 + 1] = -1;
+      param[pOff0] = u;
+      param[pOff0 + 1] = -1;
+      param[pOff0 + 2] = pressure;
 
       // Right edge vertex (side = +1)
       const pOff1 = pOff0 + 3;
-      const uvOff1 = uvOff0 + 2;
       pos[pOff1] = x;
       pos[pOff1 + 1] = y;
       pos[pOff1 + 2] = z;
       tan[pOff1] = tx;
       tan[pOff1 + 1] = ty;
       tan[pOff1 + 2] = tz;
-      param[uvOff1] = u;
-      param[uvOff1 + 1] = 1;
+      param[pOff1] = u;
+      param[pOff1 + 1] = 1;
+      param[pOff1 + 2] = pressure;
 
       vCursor += 2;
     }
 
-    for (let i = 0; i < nPts - 1; i++) {
+    for (let i = 0; i < outIdx - 1; i++) {
       const v0 = baseVertex + i * 2;
       const v1 = v0 + 1;
       const v2 = v0 + 2;
@@ -367,7 +442,7 @@ export function PlainStage({
     scene.add(floorMesh);
 
     // One ribbon mesh layer per palette colour (8 draw calls total)
-    const initialCap = isCoarse ? 4096 : 12288;
+    const initialCap = isCoarse ? 8192 : 24576;
     const layers = PALETTE.map((hex) => createColorLayer(hex, initialCap));
     for (const layer of layers) {
       scene.add(layer.mesh);
@@ -481,8 +556,12 @@ export function PlainStage({
       let totalRibbons = 0;
       for (let k = 0; k < layers.length; k++) {
         totalRibbons += frame.ribbons[k].length;
+      }
+      const subdiv = totalRibbons > 40 ? 2 : 3;
+
+      for (let k = 0; k < layers.length; k++) {
         if (firstFrame || frame.changed[k]) {
-          updateColorLayer(layers[k], frame.ribbons[k]);
+          updateColorLayer(layers[k], frame.ribbons[k], frame.widths?.[k], subdiv);
         }
       }
       firstFrame = false;

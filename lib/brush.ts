@@ -10,10 +10,12 @@ export type BrushPoint = {
 export type Brush = {
   step(xIn: number, yIn: number, dt: number): BrushPoint;
   stepQuantized(xIn: number, yIn: number, dt: number): [number, number, number, number];
+  setFromPoint(x: number, y: number, z: number): void;
+  getRadius(tOffset?: number): number;
   resetClock(): void;
 };
 
-const DEAD_ZONE = 0.08;
+const DEAD_ZONE = 0.06;
 
 export function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -32,7 +34,9 @@ export function applyDeadZone(v: number, deadZone = DEAD_ZONE): number {
   const c = clamp(v, -1, 1);
   const abs = Math.abs(c);
   if (abs < deadZone) return 0;
-  return (Math.sign(c) * (abs - deadZone)) / (1 - deadZone);
+  const norm = (abs - deadZone) / (1 - deadZone);
+  // Gentle quadratic-blended response curve: delicate control near center, sweeping power at full tilt
+  return Math.sign(c) * (0.45 * norm + 0.55 * norm * norm);
 }
 
 /**
@@ -44,30 +48,42 @@ export function tiltToInput(
   gamma: number,
   neutralBeta: number,
 ): { xIn: number; yIn: number } {
-  const xIn = clamp(gamma / 35, -1, 1);
-  const yIn = clamp((beta - neutralBeta) / 35, -1, 1);
+  const xIn = clamp(gamma / 32, -1, 1);
+  // Tilting phone nose up (beta > neutral) steers upward; nose down steers downward
+  const yIn = clamp((beta - neutralBeta) / 30, -1, 1);
   return { xIn, yIn };
 }
 
 /**
- * Shared 3D spherical-shell brush used by phones, desktop mouse, and demo bots.
+ * Shared 3D spherical-shell brush used by phones and demo bots.
  *
- * Ribbons live on a breathing spherical shell inside the unit ball (radius 1, y up):
- * - lon += (0.25 + xIn * 1.6) * dt   (a still phone draws a ring)
- * - lat eases toward yIn * 1.2 rad
- * - r = base + 0.08 * sin(t * 0.3 + phase), base in 0.55..0.95 from user id hash
- * - w = 0.3 + 0.7 * |input|
+ * Uses smooth 2nd-order angular momentum on a breathing spherical shell inside the unit ball:
+ * - Natural inclined orbit when resting (graceful diagonal halo instead of flat equator ring)
+ * - Smoothly damped horizontal & vertical angular velocity so turns carve fluid arcs with zero cusps
+ * - Expressive calligraphic width `w` (0.22..1.0) driven by gesture energy and speed
  */
 export function createBrush(userId: string): Brush {
   const h1 = hashUserId(userId);
   const h2 = hashUserId(userId + ":phase");
   const h3 = hashUserId(userId + ":lon");
+  const h4 = hashUserId(userId + ":tilt");
 
-  const base = 0.55 + (h1 / 0xffffffff) * 0.4; // 0.55..0.95
+  const base = 0.58 + (h1 / 0xffffffff) * 0.34; // 0.58..0.92
   const phase = (h2 / 0xffffffff) * Math.PI * 2;
+  const orbitTilt = 0.28 + (h4 / 0xffffffff) * 0.42; // inclined idle orbital plane
+  const orbitDir = (h1 & 1) === 0 ? 1 : -1;
+
   let lon = (h3 / 0xffffffff) * Math.PI * 2;
-  let lat = (((h1 ^ h2) >>> 0) / 0xffffffff - 0.5) * 0.9;
+  let lat = Math.sin(lon + phase) * orbitTilt * 0.7;
+  let velLon = 0.34 * orbitDir;
+  let velLat = 0;
+  let smoothW = 0.45;
   let t = 0;
+
+  function getRadius(extraSwell = 0): number {
+    const breath = 0.065 * Math.sin(t * 0.38 + phase);
+    return clamp(base + breath + extraSwell, 0.42, 0.99);
+  }
 
   function step(rawX: number, rawY: number, rawDt: number): BrushPoint {
     const dt = clamp(rawDt, 0, 0.1);
@@ -75,22 +91,43 @@ export function createBrush(userId: string): Brush {
 
     const xVal = applyDeadZone(rawX);
     const yVal = applyDeadZone(rawY);
+    const mag = Math.min(1, Math.hypot(xVal, yVal));
 
-    lon += (0.25 + xVal * 1.6) * dt;
-    const targetLat = yVal * 1.2;
-    const latEase = 1 - Math.exp(-dt * 4.5);
-    lat += (targetLat - lat) * latEase;
+    // Target longitude velocity: graceful natural drift blended with expressive steering
+    const idleLonVel = 0.32 * orbitDir;
+    const targetVelLon = idleLonVel * (1 - 0.65 * mag) + xVal * 1.95;
 
-    const r = Math.min(0.995, base + 0.08 * Math.sin(t * 0.3 + phase));
+    // Target latitude velocity: smooth pull toward tilted vertical gesture + inclined orbit wave when idle
+    const idleLatTarget = Math.sin(lon * 0.9 + phase) * orbitTilt;
+    const desiredLat =
+      mag > 0.02
+        ? clamp(yVal * 1.24, -1.24, 1.24)
+        : idleLatTarget;
+    const targetVelLat = clamp((desiredLat - lat) * (2.6 + mag * 2.2), -2.4, 2.4);
+
+    // 2nd-order velocity damping produces silky calligraphic arcs with zero sharp V-kinks
+    const velEase = 1 - Math.exp(-dt * 6.8);
+    velLon += (targetVelLon - velLon) * velEase;
+    velLat += (targetVelLat - velLat) * velEase;
+
+    lon += velLon * dt;
+    lat = clamp(lat + velLat * dt, -1.26, 1.26);
+
+    // Subtle outward bloom on bold sweeping gestures
+    const angularSpeed = Math.hypot(velLon * Math.cos(lat), velLat);
+    const speedNorm = clamp(angularSpeed / 2.2, 0, 1);
+    const r = getRadius(speedNorm * 0.06);
+
     const cosLat = Math.cos(lat);
     const x = r * cosLat * Math.cos(lon);
     const y = r * Math.sin(lat);
     const z = r * cosLat * Math.sin(lon);
 
-    const mag = Math.min(1, Math.hypot(xVal, yVal));
-    const w = clamp(0.3 + 0.7 * mag, 0, 1);
+    // Calligraphic width: sleek silk when gliding slowly, bold luminous swell on fast curves
+    const targetW = clamp(0.24 + 0.48 * mag + 0.28 * speedNorm, 0.22, 1.0);
+    smoothW += (targetW - smoothW) * (1 - Math.exp(-dt * 8));
 
-    return { x, y, z, w };
+    return { x, y, z, w: smoothW };
   }
 
   function stepQuantized(
@@ -103,13 +140,20 @@ export function createBrush(userId: string): Brush {
       clamp(Math.round(pt.x * Q), -Q, Q),
       clamp(Math.round(pt.y * Q), -Q, Q),
       clamp(Math.round(pt.z * Q), -Q, Q),
-      clamp(Math.round(pt.w * Q), 0, Q),
+      clamp(Math.round(pt.w * Q), 150, Q),
     ];
+  }
+
+  function setFromPoint(x: number, y: number, z: number) {
+    const r = Math.hypot(x, y, z);
+    if (r < 1e-4) return;
+    lat = clamp(Math.asin(clamp(y / r, -1, 1)), -1.26, 1.26);
+    lon = Math.atan2(z, x);
   }
 
   function resetClock() {
     // Keeps current shell position continuous across background/foreground transitions
   }
 
-  return { step, stepQuantized, resetClock };
+  return { step, stepQuantized, setFromPoint, getRadius, resetClock };
 }
